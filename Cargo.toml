@@ -7,5 +7,5 @@ crc = "3.4.0"
 thiserror = "2.0.21"
 # Reviewed sink and partner-discovery improvements from feat/partner-port-scan.
 # Direct pins keep the engine and adapters on one Driver trait identity.
-usbpd = { git = "https://github.com/kralonur/usbpd", rev = "4e6ba26851aee66a6b7cc90165d5063097094b53" }
-usbpd-traits = { git = "https://github.com/kralonur/usbpd", rev = "4e6ba26851aee66a6b7cc90165d5063097094b53" }
+usbpd = { git = "https://github.com/kralonur/usbpd", rev = "f52a5004c7e43202927e7f3b26e5257b495a7020" }
+usbpd-traits = { git = "https://github.com/kralonur/usbpd", rev = "f52a5004c7e43202927e7f3b26e5257b495a7020" }
