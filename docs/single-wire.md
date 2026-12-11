@@ -67,7 +67,7 @@ support undetermined.
   write nothing more: release D+ and let the charger's D+ protection (and
   SCP's watchdog) return it to 5 V. Dropping a session performs no I/O.
 - SCP and FCP requests are checked against the charger's own ranges, steps,
-  rated power and listed voltages; AFC only exposes 5 V and 9 V request
+  rated power and listed voltages; AFC exposes 5 V, 9 V and 12 V request
   choices, not discovered ratings. The caller adds its own envelope and
   confirms from measured VBUS that the output followed and later returned
   to 5 V. Never treat a cleanup timeout as confirmation of default VBUS.

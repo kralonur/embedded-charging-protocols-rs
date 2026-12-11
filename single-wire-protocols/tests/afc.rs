@@ -108,7 +108,7 @@ fn golden(source: &Source, bits: [bool; 8]) -> Vec<Edge> {
         edges.push((at, Some(high)));
         at += UI;
     }
-    // Both reference requests have an odd number of ones: parity is low.
+    // Each tested request has an odd number of ones: parity is low.
     edges.push((at, Some(false)));
     at += UI;
     for high in [false, true, false] {
@@ -140,6 +140,10 @@ fn requests_match_reference_edges_without_requiring_a_reply_byte() {
         (
             Voltage::V9,
             [false, true, false, false, false, true, true, false],
+        ),
+        (
+            Voltage::V12,
+            [false, true, true, true, true, false, false, true],
         ),
     ] {
         let mut source = Source::scheduled(16 * UI, UI);
