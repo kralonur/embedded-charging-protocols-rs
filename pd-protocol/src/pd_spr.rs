@@ -1076,6 +1076,14 @@ impl Target {
             supply: Supply::Fixed,
         }
     }
+    fn is_spr(self) -> bool {
+        // PD 3.2 Table 4.2: SPR PPS reaches 21 V. APDO positions, not
+        // the fixed 20 V ceiling, distinguish SPR from EPR (§6.4.2.1.5).
+        match self.supply {
+            Supply::Fixed => u32::from(self.mv) <= SPR_FIXED_MAX_MV,
+            Supply::Pps(object) | Supply::Avs(object) => usize::from(object) <= MAX_OBJECTS,
+        }
+    }
     fn request<L: Limits>(
         self,
         caps: &source_capabilities::SourceCapabilities,
@@ -2697,12 +2705,12 @@ impl<L: Limits> DevicePolicyManager for Policy<'_, '_, L> {
                 selection.set_rx_idle(false);
                 return Poll::Ready(Event::DiscoverCable);
             }
-            if self.shared.borrow().epr_active && selection.epr_exit.get()
-                && selection.established_target().is_some_and(|target| match target.supply {
-                    Supply::Fixed => target.mv <= SPR_FIXED_MAX_MV as u16,
-                    Supply::Pps(object) | Supply::Avs(object) => usize::from(object) <= MAX_OBJECTS,
-                })
-                && !selection.request_in_flight() && !selection.has_pending() {
+            if self.shared.borrow().epr_active
+                && selection.epr_exit.get()
+                && selection.established_target().is_some_and(Target::is_spr)
+                && !selection.request_in_flight()
+                && !selection.has_pending()
+            {
                 selection.epr_exit_armed.set(true);
                 selection.epr_state.set(EprState::Exiting);
                 selection.set_rx_idle(false);
@@ -2781,19 +2789,27 @@ impl<L: Limits> DevicePolicyManager for Policy<'_, '_, L> {
                 }
                 None => return Poll::Pending,
             };
-            let needs_epr = u32::from(target.mv) > SPR_FIXED_MAX_MV
-                || matches!(target.supply, Supply::Avs(object) if usize::from(object) > MAX_OBJECTS);
+            let needs_epr = !target.is_spr();
             if needs_epr && !self.shared.borrow().epr_active {
-                if !L::EPR || !selection.epr_capable() { return Poll::Pending; }
+                if !L::EPR || !selection.epr_capable() {
+                    return Poll::Pending;
+                }
                 selection.epr_target.set(Some(target));
                 selection.epr_state.set(EprState::Entering);
                 selection.epr_enter_armed.set(true);
                 selection.set_rx_idle(false);
-                return Poll::Ready(Event::enter_epr_mode(epr_pdps::<L>().map_or(0, |(_, operational, _)| operational)));
+                return Poll::Ready(Event::enter_epr_mode(
+                    epr_pdps::<L>().map_or(0, |(_, operational, _)| operational),
+                ));
             }
-            if self.shared.borrow().epr_active && !needs_epr { selection.epr_exit.set(true); }
-            let requested = if self.shared.borrow().epr_active { request_epr::<L>(capabilities, target) }
-                else { target.request::<L>(capabilities) };
+            if self.shared.borrow().epr_active && !needs_epr {
+                selection.epr_exit.set(true);
+            }
+            let requested = if self.shared.borrow().epr_active {
+                request_epr::<L>(capabilities, target)
+            } else {
+                target.request::<L>(capabilities)
+            };
             match requested {
                 Ok(request) => {
                     selection.target.set(target);

@@ -186,6 +186,50 @@ impl Driver for Port<'_> {
     }
 }
 #[test]
+fn upper_pps_voltages_stay_in_spr_even_on_epr_capable_sources() {
+    // PD 3.2 Tables 4.2 and 6.13: 20 V Prog advertises 5–21 V, here at 3 A.
+    const PPS: u32 = 0xc000_0000 | 210 << 17 | 50 << 8 | 60;
+    for first in [fixed(5_000), spr()[0]] {
+        NOW.set(0);
+        let selection = pd::Selection::<Limits>::new();
+        let source = Rc::new(RefCell::new(Source::default()));
+        let objects = [first, fixed(9_000), fixed(15_000), fixed(20_000), PPS];
+        // Source_Capabilities with five data objects.
+        source.borrow_mut().send(
+            0x5001,
+            &objects
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        );
+        let mut port = Port {
+            source: source.clone(),
+            selection: &selection,
+        };
+        let trace = RefCell::new(pd::MaintainedTrace::default());
+        let mut trial = pd::Trial::<Limits>::maintained();
+        let mut engine =
+            std::pin::pin!(trial.run_selectable::<_, Timer>(&mut port, &trace, &selection));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(engine.as_mut().poll(&mut cx).is_pending());
+        for mv in [20_000, 20_020, 21_000] {
+            let target = pd::Target {
+                mv,
+                ma: 1_000,
+                supply: Supply::Pps(5),
+            };
+            assert!(selection.preview(target));
+            assert!(selection.confirm());
+            assert!(engine.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(selection.established_target(), Some(target));
+            assert_eq!(selection.epr_state(), EprState::Spr);
+        }
+        // Only the initial 5 V Request and the three confirmed PPS Requests.
+        assert_eq!(source.borrow().tx.len(), 4);
+    }
+}
+
+#[test]
 fn confirmed_epr_profiles_enter_keep_alive_and_exit_through_an_spr_contract() {
     for avs in [false, true] {
         NOW.set(0);
