@@ -36,16 +36,18 @@ const RESET_UI: u32 = 100;
 pub enum Voltage {
     V5,
     V9,
+    V12,
 }
 
 impl Voltage {
-    pub const ALL: [Self; 2] = [Self::V5, Self::V9];
+    pub const ALL: [Self; 3] = [Self::V5, Self::V9, Self::V12];
 
     /// Nominal output in mV.
     pub const fn millivolts(self) -> u16 {
         match self {
             Self::V5 => 5_000,
             Self::V9 => 9_000,
+            Self::V12 => 12_000,
         }
     }
 
@@ -55,12 +57,15 @@ impl Voltage {
             .find(|voltage| voltage.millivolts() == mv)
     }
 
-    /// Established requests from `afc_communication`. The low nibble is
-    /// not a measured current or permission to draw that current.
+    /// Requests from `afc_communication` (5 V and 9 V) and a measured
+    /// [AFC capture](https://github.com/kralonur/kws-x1-standalone-rs/issues/41#issuecomment-7619351638)
+    /// (12 V). The low nibble is not a measured current or
+    /// permission to draw that current.
     const fn byte(self) -> u8 {
         match self {
             Self::V5 => 0x08,
             Self::V9 => 0x46,
+            Self::V12 => 0x79,
         }
     }
 }

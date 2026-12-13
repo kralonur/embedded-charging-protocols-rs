@@ -77,7 +77,7 @@ request/control errors, and `sniff` provides passive SCP/FCP decoding.
   The adapter's latched fault flags are cleared when a session starts, then
   checked before each change and on every refresh.
 - Samsung AFC over the same electrical transport (`afc`), with D+ kept at
-  0.6 V: 5 V and 9 V requests using AFC-specific framing and 5–20 UI slave
+  0.6 V: 5 V, 9 V and 12 V requests using AFC-specific framing and 5–20 UI slave
   pings. As in the reference driver, response data is skipped, not required
   to decode as one byte. A 100-UI reset pulse supports safe shutdown; only
   measured VBUS confirms an output or return to 5 V. Detection is not a
