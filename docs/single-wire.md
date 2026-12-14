@@ -49,10 +49,12 @@ support undetermined.
 ## Output sessions
 
 - A session queues work; each `poll` runs one transaction. `set` refuses with
-  `Busy` until the queue is empty. Writes are never retried, because a lost
-  reply can hide an applied write; every setpoint write is read back.
-- SCP: `start` enables protocol mode with D+ and temperature protection kept
-  on and a 2 s watchdog. Call `refresh` well inside that watchdog. `stop`
+  `Busy` until the queue is empty. A write with a damaged or missing reply
+  is retried like a read (Huawei's `SC8545_SCP_RETRY_TIME`, three attempts);
+  every value is absolute, so a repeat is harmless, and every write is read
+  back. A NACK is an answer and ends the session.
+- SCP: `start` enables protocol mode with the charger's D+ protection bit as
+  read and temperature protection on, and a 2 s watchdog. Call `refresh` well inside that watchdog. `stop`
   restores ordinary output mode.
 - FCP: `start` first reads the latched fault flags (0x28) to clear them;
   `set` and `refresh` fail on any flag set after that. FCP has no watchdog.

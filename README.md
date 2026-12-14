@@ -69,8 +69,10 @@ request/control errors, and `sniff` provides passive SCP/FCP decoding.
 - SCP read-only detection (`scp`): whitelisted adapter-type and capability registers.
 - Explicit voltage/current output control (`scp::control`): requests are checked
   against the adapter's ranges, steps and rated power; every write is
-  acknowledged and read back, never retried; protections stay enabled and a
-  finite adapter watchdog drops the output if the caller stops refreshing.
+  acknowledged and read back, and retried like a read on a damaged reply;
+  the charger's D+ protection bit is kept as read, other protections stay
+  enabled and a finite adapter watchdog drops the output if the caller stops
+  refreshing.
   One transaction per poll, so a caller stays responsive. No authentication.
 - FCP over the same PHY (`fcp`): the adapter's listed output voltages and
   rated power, and setting one of them, written, read back, then applied.

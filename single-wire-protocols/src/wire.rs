@@ -52,6 +52,11 @@ const TX_TOLERANCE_DIVISOR: u32 = 10;
 /// Longest single sample in µs. Implementation choice: at least four
 /// observations within the shortest received sync (Table B.4 `Tb/4-MR`, 36 µs).
 const SAMPLE_MAX_US: u32 = 8;
+/// Shortest received sync pulse accepted, in µs. Table B.4 `Tb/4-MR` is
+/// 36–44 µs, but a tested charger's pulses measured 30 µs. A sync differs
+/// from a data bit (at least 144 µs) by length, so the lower bound only
+/// rejects glitches: half of the nominal quarter UI.
+const SYNC_MIN_US: u32 = UI_US / 8;
 /// Polling step in µs. Implementation choice for sub-sync edge timestamps.
 const POLL_US: u32 = 1;
 /// Attempts per transaction. Huawei's `SC8545_SCP_RETRY_TIME` and Samsung's
@@ -81,17 +86,22 @@ pub(super) fn retried<T: Transport, R>(
     attempt(phy)
 }
 
-/// Control writes are never retried: a missing reply may hide an applied
-/// write. The caller must release the session on any ambiguous outcome.
-/// Two-byte values use one packet, avoiding partially updated setpoints.
+/// Write one or two registers, retrying damaged or unanswered transactions
+/// like Huawei's `sc8545_scp_adapter_reg_write` (`SC8545_SCP_RETRY_TIME`).
+/// Every value written is absolute, so repeating an applied write is
+/// harmless; a NACK is an answer and is not retried. Two-byte values use
+/// one packet, avoiding partially updated setpoints.
 pub(super) fn write<T: Transport>(
     phy: &mut T,
     register: u8,
     value: &[u8],
 ) -> Result<(), Error<T::Error>> {
     match value {
-        [byte] => attempt(phy, &[WRITE, register, *byte], false).map(|_| ()),
-        [high, low] => attempt(phy, &[MULTI_WRITE, register, 2, *high, *low], false).map(|_| ()),
+        [byte] => retried(phy, |phy| attempt(phy, &[WRITE, register, *byte], false)).map(|_| ()),
+        [high, low] => retried(phy, |phy| {
+            attempt(phy, &[MULTI_WRITE, register, 2, *high, *low], false)
+        })
+        .map(|_| ()),
         // All callers are internal and use one- or two-byte control registers.
         _ => Err(Error::Framing),
     }
@@ -249,7 +259,8 @@ fn sync<T: Transport>(phy: &mut T, previous: bool, next: bool) -> Result<(), Err
 
 /// Decode a two or three ¼-UI sync and return where the next bit starts
 /// and its level. The level half a UI after the third edge tells a long
-/// first bit apart from a third sync pulse.
+/// first bit apart from a third sync pulse; a third pulse is assumed as
+/// long as the measured second, so short pulses do not shift the bit grid.
 fn receive_sync<T: Transport>(
     phy: &mut T,
     previous: bool,
@@ -258,17 +269,17 @@ fn receive_sync<T: Transport>(
     let quarter = ui / 4;
     let first = wait_level(phy, !previous, phy.now_us() + RESPONSE_UI * ui)?;
     let second = wait_level(phy, previous, first + quarter + SAMPLE_MAX_US)?;
-    if second - first + SAMPLE_MAX_US < quarter {
+    if second - first < SYNC_MIN_US {
         return Err(Error::Framing);
     }
     let third = wait_level(phy, !previous, second + quarter + SAMPLE_MAX_US)?;
-    if third - second + SAMPLE_MAX_US < quarter {
+    if third - second < SYNC_MIN_US {
         return Err(Error::Framing);
     }
     wait_until(phy, third + ui / 2)?;
     let level = sample(phy)?;
     let start = if level == previous {
-        third + quarter
+        third + (third - second)
     } else {
         third
     };
@@ -290,7 +301,8 @@ fn receive_byte<T: Transport>(
     }
     wait_until(phy, start + 8 * ui + ui / 2)?;
     let parity = sample(phy)?;
-    wait_until(phy, start + 9 * ui)?;
+    // Return at the parity bit's centre: the next sync's first edge is
+    // half a UI away, so a charger whose bits run short is not missed.
     Ok((byte, parity))
 }
 

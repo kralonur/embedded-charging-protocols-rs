@@ -18,6 +18,9 @@ pub(crate) const SHORT_VOLTAGE: u8 = 0xca;
 const SHORT_CURRENT: u8 = 0xcb;
 /// Control byte 0: output on, protocol mode, D+ protection disabled,
 /// reset, ACK reporting and port-overtemperature protection, respectively.
+/// The charger sets D+ protection disabled itself when SCP traffic starts
+/// and clears it 0.2 s later or at the next command (B.5.2, Table B.21);
+/// it is kept as read, like Huawei's mode-bit-only write, and not compared.
 const ENABLE: u8 = 1 << 7;
 const MODE: u8 = 1 << 6;
 const NO_DP_PROTECTION: u8 = 1 << 4;
@@ -121,8 +124,9 @@ enum Step {
 /// An explicitly enabled output session. Each procedure only queues
 /// transactions; [`Session::poll`] runs one per call, so a caller can keep
 /// other work going between them. Drop does not perform I/O: the caller
-/// must stop it, or release D+ on errors. D+ protection and the finite
-/// watchdog must remain enabled; never retain the drive after an error.
+/// must stop it, or release D+ on errors. D+ protection stays as the
+/// charger sets it; the finite watchdog must remain enabled; never retain
+/// the drive after an error.
 /// Physical VBUS verification and platform limits are caller duties.
 pub struct Session {
     adapter: Adapter,
@@ -136,7 +140,8 @@ pub struct Session {
 
 impl Session {
     /// Queue the start: read the control and timer bytes, enable protocol
-    /// mode with D+ and temperature protection kept, set the finite
+    /// mode with the charger's D+ protection bit and temperature protection
+    /// kept, set the finite
     /// watchdog, start from the smallest current, then set `output`.
     pub fn start(adapter: Adapter, output: Output) -> Result<Self, RequestError> {
         Output::new(adapter, output.mv, output.ma)?;
@@ -235,15 +240,17 @@ impl Session {
                 if control & ENABLE == 0 || control & (MODE | RESET) != 0 {
                     return Err(ControlError::Protection);
                 }
-                // Preserve ACK reporting, but explicitly keep D+ and
-                // temperature protection enabled. No reset or reserved bits.
-                self.control = (control & (ENABLE | ACK_REPORT)) | MODE | TEMPERATURE_PROTECTION;
+                // Preserve ACK reporting and the charger's D+ protection
+                // bit; keep temperature protection. No reset or reserved bits.
+                self.control = (control & (ENABLE | ACK_REPORT | NO_DP_PROTECTION))
+                    | MODE
+                    | TEMPERATURE_PROTECTION;
             }
             Step::CaptureTimer => {
                 self.timer = (read(phy, TIMER)? & DEGLITCH) | WATCHDOG;
                 self.queue_start()?;
             }
-            Step::CheckControl if read(phy, CONTROL)? != self.control => {
+            Step::CheckControl if (read(phy, CONTROL)? ^ self.control) & !NO_DP_PROTECTION != 0 => {
                 return Err(ControlError::Protection);
             }
             Step::CheckTimer if read(phy, TIMER)? & !DEGLITCH != WATCHDOG => {
@@ -260,7 +267,12 @@ impl Session {
             } => wire::write(phy, register, &bytes[..usize::from(len)])
                 .map_err(ControlError::Wire)?,
             Step::Verify { register, expected } => {
-                if read(phy, register)? != expected {
+                let ignored = if register == CONTROL {
+                    NO_DP_PROTECTION
+                } else {
+                    0
+                };
+                if (read(phy, register)? ^ expected) & !ignored != 0 {
                     return Err(ControlError::Readback);
                 }
             }
@@ -298,8 +310,7 @@ impl Session {
         }
     }
 
-    /// Queue a write and a readback per byte. Writes are never retried:
-    /// a missing reply may hide an applied write.
+    /// Queue a write and a readback per byte.
     fn write(&mut self, register: u8, bytes: &[u8]) {
         let mut buffer = [0; 2];
         buffer[..bytes.len()].copy_from_slice(bytes);

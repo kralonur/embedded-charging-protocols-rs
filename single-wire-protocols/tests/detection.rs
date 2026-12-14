@@ -33,6 +33,8 @@ struct Source {
     command_start: usize,
     reject_write: bool,
     corrupt_readback: bool,
+    damaged_write_acks: usize,
+    sync_us: u64,
 }
 
 impl Source {
@@ -54,6 +56,8 @@ impl Source {
             command_start: 0,
             reject_write: false,
             corrupt_readback: false,
+            damaged_write_acks: 0,
+            sync_us: Q,
         }
     }
 
@@ -108,7 +112,9 @@ impl Source {
             Reply::BadCrc | Reply::BadParity => vec![0x08, 0x98],
         };
         let checksum = checksum(&packet);
-        packet.push(if matches!(reply, Reply::BadCrc) {
+        let damaged = matches!(reply, Reply::WriteAck) && self.damaged_write_acks > 0;
+        self.damaged_write_acks -= usize::from(damaged);
+        packet.push(if matches!(reply, Reply::BadCrc) || damaged {
             checksum ^ 1
         } else {
             checksum
@@ -116,7 +122,7 @@ impl Source {
         let mut previous = false;
         for (index, byte) in packet.into_iter().enumerate() {
             let next = byte & 0x80 != 0;
-            sync(&mut self.edges, &mut at, previous, next);
+            sync(&mut self.edges, &mut at, previous, next, self.sync_us);
             for bit in (0..8).rev() {
                 self.edges.push((at, byte & (1 << bit) != 0));
                 at += UI;
@@ -128,21 +134,21 @@ impl Source {
             self.edges.push((at, previous));
             at += UI;
         }
-        sync(&mut self.edges, &mut at, previous, true);
+        sync(&mut self.edges, &mut at, previous, true, self.sync_us);
         self.edges.push((at, true));
         at += 16 * UI;
         self.edges.push((at, false));
     }
 }
 
-fn sync(edges: &mut Vec<(u64, bool)>, at: &mut u64, previous: bool, next: bool) {
+fn sync(edges: &mut Vec<(u64, bool)>, at: &mut u64, previous: bool, next: bool, q: u64) {
     for high in [!previous, previous] {
         edges.push((*at, high));
-        *at += Q;
+        *at += q;
     }
     if previous == next {
         edges.push((*at, !previous));
-        *at += Q;
+        *at += q;
     }
 }
 
@@ -195,6 +201,13 @@ impl Transport for Source {
         self.now as u32
     }
     fn delay_us(&mut self, us: u32) {
+        // The 100-UI gap before a retry: an aborted attempt starts over at
+        // a fresh transaction, with no partial command bits kept.
+        if us == 100 * UI as u32 {
+            self.pings = self.pings.div_ceil(3) * 3;
+            self.pending = false;
+            self.read_bits.truncate(self.command_start);
+        }
         if self.level == Some(true) && us == 2_560 {
             self.pings += 1;
             self.pending = true;
@@ -434,7 +447,7 @@ fn output_control_checks_writes_preserves_protections_and_stops() {
 }
 
 #[test]
-fn output_control_rejects_bad_requests_and_ambiguous_writes_without_retry() {
+fn output_control_rejects_bad_requests_and_refused_writes_without_retry() {
     use single_wire_protocols::control::{ControlError, RequestError};
     use single_wire_protocols::scp::control::{Output, Session};
     let adapter = controlled_adapter();
@@ -544,4 +557,62 @@ fn fcp_detects_listed_voltages_and_applies_only_checked_writes() {
     let mut source = fcp_source();
     source.registers.as_mut().unwrap()[0x21] = 3;
     assert_eq!(fcp_detect(&mut source), Err(Error::NotFcp));
+}
+
+// Captured on a tested charger: 0xA0 reads 0x91 (D+ protection disabled by
+// the charger itself). The start keeps that bit, as Huawei's mode-only
+// write, and tolerates the charger clearing it; every other bit is checked.
+#[test]
+fn activation_keeps_the_chargers_dp_protection_bit() {
+    use single_wire_protocols::control::ControlError;
+    use single_wire_protocols::scp::control::{Output, Session};
+    let adapter = controlled_adapter();
+    let mut source = controlled_source();
+    source.registers.as_mut().unwrap()[0xa0] = 0x91;
+    let mut session = Session::start(adapter, Output::new(adapter, 9_000, 1_000).unwrap()).unwrap();
+    run(&mut session, &mut source).unwrap();
+    assert!(source.commands.contains(&vec![0x0b, 0xa0, 0xd1]));
+    source.registers.as_mut().unwrap()[0xa0] = 0xc1;
+    session.refresh();
+    run(&mut session, &mut source).unwrap();
+    source.registers.as_mut().unwrap()[0xa0] = 0xc0;
+    session.refresh();
+    assert_eq!(
+        run(&mut session, &mut source),
+        Err(ControlError::Protection)
+    );
+}
+
+// The same charger's reply syncs measured 30 µs, below Table B.4's 36 µs;
+// they are still far from a 144 µs bit and must decode.
+#[test]
+fn short_charger_syncs_decode() {
+    use single_wire_protocols::scp::control::{Output, Session};
+    let adapter = controlled_adapter();
+    for sync_us in [24, 30, 44] {
+        let mut source = controlled_source();
+        source.sync_us = sync_us;
+        let mut session =
+            Session::start(adapter, Output::new(adapter, 9_000, 1_000).unwrap()).unwrap();
+        assert_eq!(run(&mut session, &mut source), Ok(()), "{sync_us} µs");
+    }
+}
+
+// A damaged write acknowledgement is retried like a read, as Huawei's
+// driver does, instead of releasing D+ and dropping the charger's output.
+#[test]
+fn damaged_write_acknowledgement_is_retried() {
+    use single_wire_protocols::scp::control::{Output, Session};
+    let adapter = controlled_adapter();
+    let mut source = controlled_source();
+    source.damaged_write_acks = 2;
+    let mut session = Session::start(adapter, Output::new(adapter, 9_000, 1_000).unwrap()).unwrap();
+    run(&mut session, &mut source).unwrap();
+    let control_writes = source
+        .commands
+        .iter()
+        .filter(|command| command[..2] == [0x0b, 0xa0])
+        .count();
+    assert_eq!(control_writes, 3);
+    assert_eq!(source.registers.unwrap()[0xa0], 0xc1);
 }

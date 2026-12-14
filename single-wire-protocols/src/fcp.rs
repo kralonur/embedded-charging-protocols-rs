@@ -256,8 +256,6 @@ impl Session {
                 }
                 self.writing.then_some(Step::Write)
             }
-            // Writes are never retried: a missing reply may hide an
-            // applied write.
             Step::Write => {
                 wire::write(phy, VOLTAGE, &[code]).map_err(ControlError::Wire)?;
                 Some(Step::Verify)
