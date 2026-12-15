@@ -221,7 +221,7 @@ dependencies = [
 [[package]]
 name = "usbpd"
 version = "2.0.0"
-source = "git+https://github.com/kralonur/usbpd?rev=f52a5004c7e43202927e7f3b26e5257b495a7020#f52a5004c7e43202927e7f3b26e5257b495a7020"
+source = "git+https://github.com/kralonur/usbpd?rev=d3efa8bda7082bccfc8bac4ab165423c14921871#d3efa8bda7082bccfc8bac4ab165423c14921871"
 dependencies = [
  "byteorder",
  "embassy-futures",
@@ -235,4 +235,4 @@ dependencies = [
 [[package]]
 name = "usbpd-traits"
 version = "2.0.0"
-source = "git+https://github.com/kralonur/usbpd?rev=f52a5004c7e43202927e7f3b26e5257b495a7020#f52a5004c7e43202927e7f3b26e5257b495a7020"
+source = "git+https://github.com/kralonur/usbpd?rev=d3efa8bda7082bccfc8bac4ab165423c14921871#d3efa8bda7082bccfc8bac4ab165423c14921871"
