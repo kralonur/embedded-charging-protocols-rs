@@ -4,7 +4,7 @@
 
 - Repository: <https://github.com/kralonur/usbpd>
 - Branch at selection: `feat/pd-3-3`
-- Full revision: `a2e7c0725b692b2e854937443329f67a64c1075c`
+- Full revision: `3cc44517fde9d567712335ea1db45d7ab182f48a`
 - Previous pin: `714d82a71269d744ab0dba531b58970cb118a7fb`
 - Partner-discovery review baseline: `99bf0229450fa807e225c9b2f6b85f655c2842f4`
 - EPR review baseline: `9c1325e1ecf6be5f5f53be656ae3658dd7131101`

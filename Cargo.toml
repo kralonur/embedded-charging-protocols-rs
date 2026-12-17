@@ -7,5 +7,5 @@ crc = "3.4.0"
 thiserror = "2.0.21"
 # Sink and partner discovery require the fork's policy and cable hooks.
 # Direct pins keep the engine and adapters on one Driver trait identity.
-usbpd = { git = "https://github.com/kralonur/usbpd", rev = "a2e7c0725b692b2e854937443329f67a64c1075c" }
-usbpd-traits = { git = "https://github.com/kralonur/usbpd", rev = "a2e7c0725b692b2e854937443329f67a64c1075c" }
+usbpd = { git = "https://github.com/kralonur/usbpd", rev = "3cc44517fde9d567712335ea1db45d7ab182f48a" }
+usbpd-traits = { git = "https://github.com/kralonur/usbpd", rev = "3cc44517fde9d567712335ea1db45d7ab182f48a" }
