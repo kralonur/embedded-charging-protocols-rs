@@ -3,9 +3,9 @@
 ## Selected revision
 
 - Repository: <https://github.com/kralonur/usbpd>
-- Branch at selection: `main`
-- Full revision: `714d82a71269d744ab0dba531b58970cb118a7fb`
-- Previous pin: `7691208b68055c378230a7a231131a1709a0e2f8`
+- Branch at selection: `feat/pd-3-3`
+- Full revision: `a2e7c0725b692b2e854937443329f67a64c1075c`
+- Previous pin: `714d82a71269d744ab0dba531b58970cb118a7fb`
 - Partner-discovery review baseline: `99bf0229450fa807e225c9b2f6b85f655c2842f4`
 - EPR review baseline: `9c1325e1ecf6be5f5f53be656ae3658dd7131101`
 - Fork baseline examined: `72008c424eeebd0ea271eb5794ff000b3832a134`
@@ -47,7 +47,7 @@ requires automatic GoodCRC and retries, blocks
 optional recovery, and ends after mandatory Hard Reset signaling. Chunk assembly
 stays off unless the caller sets `Limits::EPR_OFFER`: then an explicit request
 sends EPR_Get_Source_Cap from Ready (not standard for a Sink without EPR Mode,
-section 6.5.14.1) and the answer is informational only. With it, another
+section 6.5.17.1) and the answer is informational only. With it, another
 multi-Chunk Message fails closed instead of getting Not_Supported. A Deferred
 EPR_Get_Source_Cap returns to Ready and is asked again after the caller's
 cooldown, up to its unsent-attempt limit.
@@ -77,9 +77,9 @@ Discover Identity queries. Responses retain all seven possible message objects;
 identity ACK requires the three mandatory VDOs after the VDM header, while NAK
 and BUSY must contain no further VDOs. Unknown sink APDO subtypes remain raw.
 The engine preserves the negotiated SVDM version across later scans and soft
-resets, resetting it on Hard Reset and reattach (USB PD R3.2 V1.2 section
+resets, resetting it on Hard Reset and reattach (USB PD R3.3 V1.0 section
 8.5.1). Identity's VDMResponseTimer runs for the 50 ms maximum of
-tVDMSenderResponse (Table 7.9) and subtracts the transport's GoodCRC
+tVDMSenderResponse (Table 7.10) and subtracts the transport's GoodCRC
 confirmation delay; unsupported queries and timeouts return to Ready with the
 established contract. In PD3 Ready, Structured VDM requests are answered NAK
 (Table 7.2) and the response timers are matched by type through
@@ -89,9 +89,8 @@ The wrapper separately authorizes each explicitly armed query at fixed 5 V;
 Sink_Capabilities is queried only when the partner advertises dual-role power.
 No local source capability is advertised to unlock this path: section 7.5 lets
 Ports initiate any AMS not explicitly forbidden, and Table 7.4 lists Get Sink
-Capabilities with transmitter Any (R3.2 V1.1 Table 6.77 had not allowed it from
-a Sink-only port). This adds no source operation, role swap or VCONN permission
-and is not a compliance claim.
+Capabilities with transmitter Any. This adds no source operation, role swap
+or VCONN permission and is not a compliance claim.
 
 The fork passed all 90 engine tests, strict all-target Clippy and a
 `serde,defmt` library Clippy check. Portable sessions cover the supplied wire shapes,

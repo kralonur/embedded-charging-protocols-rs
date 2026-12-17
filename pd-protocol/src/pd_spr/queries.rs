@@ -1,7 +1,92 @@
 //! PPS status, partner information and port scan scheduling.
 use super::*;
 
+// USB PD R3.3 V1.0 Table 6.25: independent update flags in the ADO.
+const UPDATE_POWER: u32 = 1 << 15;
+const UPDATE_INFO: u32 = 1 << 14;
+const UPDATE_REVISION: u32 = 1 << 13;
+const UPDATE_DISCOVERY: u32 = 1 << 12;
+// Table 6.25: this profile tracks only the first fixed battery (0) or slot (4).
+const BATTERY_CHANGE: u32 = 1 << 25;
+const FIXED_ZERO: u32 = 1 << 20;
+const SLOT_FOUR: u32 = 1 << 16;
+// Extended Alert Event flag and event code 5: Source Reducing Capabilities.
+const EXTENDED_EVENT_MASK: u32 = (1 << 31) | 0xf;
+const REDUCING_CAPABILITIES: u32 = (1 << 31) | 5;
+
 impl<L: Limits> Selection<L> {
+    /// Reopen only the affected information requests (Table 7.9). Repeated
+    /// notifications coalesce in the same Pending answers as initial discovery.
+    pub(super) fn source_alert(&self, ado: u32) {
+        let mut info = self.partner.get();
+        if alert_wants_status(ado) {
+            self.status_requested.set(true);
+        }
+        if ado & UPDATE_POWER != 0 {
+            self.request_source_refresh();
+            info.source_extended = Answer::Pending;
+            info.source_info = Answer::Pending;
+            // The refreshed SCEDB may select a different first battery.
+            info.battery_capabilities = Answer::Pending;
+            info.battery_status = Answer::Pending;
+            if matches!(
+                self.epr_offer.get(),
+                EprOffer::Received(_) | EprOffer::NoAnswer
+            ) && self.epr_state.get() != EprState::Active
+            {
+                self.request_epr_offer();
+            }
+        } else if ado & EXTENDED_EVENT_MASK == REDUCING_CAPABILITIES {
+            info.source_info = Answer::Pending;
+        }
+        if ado & BATTERY_CHANGE != 0
+            && let Answer::Value(source) = info.source_extended
+            && let Some(reference) = source.first_battery()
+            && ado
+                & (if reference == 0 {
+                    FIXED_ZERO
+                } else {
+                    SLOT_FOUR
+                })
+                != 0
+        {
+            info.battery_status = Answer::Pending;
+        }
+        if ado & UPDATE_INFO != 0 {
+            info.manufacturer = Answer::Pending;
+        }
+        if ado & UPDATE_REVISION != 0 {
+            info.revision = Answer::Pending;
+        }
+        // Never initiate a first scan, force 5 V, or change roles for an Alert.
+        if let Some(port) = &mut info.port {
+            if ado & UPDATE_DISCOVERY != 0 {
+                port.identity = Answer::Pending;
+            }
+            if ado & UPDATE_POWER != 0 && self.dual_role_power.get() {
+                port.sink = Answer::Pending;
+            }
+            if port.next_query().is_some() {
+                if self.port_scan_ready() {
+                    self.port_requested.set(true);
+                } else {
+                    port.interrupt();
+                    self.port_requested.set(false);
+                }
+            }
+        }
+        self.partner.set(info);
+        self.delay_query_repeat();
+    }
+
+    // Never let an Alert or a new explicit port scan bypass tAMSRepeat.
+    pub(super) fn delay_query_repeat(&self) {
+        if let Some(at) = self.query_at_ms.get() {
+            self.query_at_ms
+                .set(Some(at.max(self.query_repeat_at_ms.get())));
+        }
+    }
+
     /// Get_PPS_Status is due: an idle PD3 PPS contract, after the caller's settle delay
     /// from establishment, and no user change, refresh or cooldown.
     pub fn pps_status_due(&self) -> bool {
@@ -37,22 +122,31 @@ impl<L: Limits> Selection<L> {
                 .get()
                 .is_some_and(|at| self.now_ms.get() >= at)
     }
-    /// Explicit port scan first, then the once-per-session list, then Get_Status
+    /// Explicit port scan first, then outstanding information, then Get_Status
     /// whenever an Alert asked for it.
     pub fn next_query(&self) -> Option<PartnerQuery> {
         self.port_query()
             .or_else(|| self.listed_query())
             .or(self.status_requested.get().then_some(PartnerQuery::Status))
     }
-    /// The once-per-session request asked next: [`QUERIES`] in order, then the
-    /// Battery requests the SCEDB answer calls for.
+    /// Initial and invalidated answers in the same order as [`QUERIES`].
     fn listed_query(&self) -> Option<PartnerQuery> {
-        QUERIES
-            .get(self.query_index.get() as usize)
-            .copied()
-            .or_else(|| self.partner.get().battery_query())
+        let info = self.partner.get();
+        if info.source_extended.is_pending() {
+            Some(PartnerQuery::SourceCapabilitiesExtended)
+        } else if info.revision.is_pending() {
+            Some(PartnerQuery::Revision)
+        } else if info.manufacturer.is_pending() {
+            Some(PartnerQuery::ManufacturerInfo)
+        } else if info.source_info.is_pending() {
+            Some(PartnerQuery::SourceInfo)
+        } else if info.status.is_pending() {
+            Some(PartnerQuery::Status)
+        } else {
+            info.battery_query()
+        }
     }
-    /// The current request is one of the once-per-session list (not an Alert's Get_Status).
+    /// The current request is not an Alert's extra Get_Status.
     pub(super) fn in_list(&self) -> bool {
         self.port_query().is_some() || self.listed_query().is_some()
     }
@@ -76,6 +170,7 @@ impl<L: Limits> Selection<L> {
                 .get()
                 .saturating_add(L::SESSION_POLICY.query_settle_ms),
         ));
+        self.delay_query_repeat();
         if let Some(waker) = self.waker.borrow().as_ref() {
             waker.wake_by_ref();
         }
@@ -84,7 +179,7 @@ impl<L: Limits> Selection<L> {
     /// Shared precondition, rechecked by the armed wire gate before each request.
     fn port_scan_ready(&self) -> bool {
         self.peer_revision.get() == 2
-            && self.epr_state.get() == EprState::Spr
+            && self.in_spr()
             && !self.request_in_flight.get()
             && !self.has_pending()
             && !self.cable_active.get()
@@ -122,17 +217,14 @@ impl<L: Limits> Selection<L> {
     }
     // Explicit port requests and Battery requests advance by their recorded outcomes.
     pub(super) fn advance_query(&self, query: PartnerQuery) {
-        if pd_partner::is_port_query(query) {
-            if self
+        if pd_partner::is_port_query(query)
+            && self
                 .partner
                 .get()
                 .port
                 .is_none_or(|port| port.next_query().is_none())
-            {
-                self.port_requested.set(false);
-            }
-        } else if (self.query_index.get() as usize) < QUERIES.len() {
-            self.query_index.set(self.query_index.get() + 1);
+        {
+            self.port_requested.set(false);
         }
         self.query_deferrals.set(0);
     }

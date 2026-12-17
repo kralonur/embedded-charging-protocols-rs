@@ -23,11 +23,12 @@ use usbpd::sink::{
     },
     policy_engine::Sink,
 };
+use usbpd::timers::AMS_REPEAT_MS;
 /// Upstream timer interface implemented by the caller.
 pub use usbpd::timers::{Timer, TimerType};
 use usbpd_traits::{Driver, DriverTxError};
 
-/// Caller-supplied port identity (Sink Capabilities Extended, Table 6.61).
+/// Caller-supplied port identity (Sink Capabilities Extended, Table 6.70).
 /// The caller owns the accuracy of vendor IDs, certification ID and versions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SinkIdentity {
@@ -101,7 +102,7 @@ pub trait Limits {
     const HIGHER_CAPABILITY: bool;
     /// Unconstrained Power: Sink PDO bit 27 (Table 6.9).
     const UNCONSTRAINED_POWER: bool;
-    /// SKEDB Sink Modes bits 1..4 (Table 6.61, section 7.19.4.3): VBUS, AC
+    /// SKEDB Sink Modes bits 1..4 (Table 6.70, section 7.19.4.3): VBUS, AC
     /// supply, Battery, Battery essentially unlimited. Bits 0 (PPS) and 5 (AVS)
     /// are what the library supports and are set by it.
     const SINK_POWER_MODES: u8;
@@ -109,7 +110,7 @@ pub trait Limits {
     const PPS_REFRESH_MS: u64;
     /// Ask an EPR Mode capable Source for EPR_Source_Capabilities, only on the
     /// caller's request ([`Selection::request_epr_offer`]). NOT STANDARD
-    /// (section 6.5.14.1): EPR_Get_Source_Cap is for EPR capable Sinks. The
+    /// (section 6.5.17.1): EPR_Get_Source_Cap is for EPR capable Sinks. The
     /// answer is informational only: this port stays in SPR Mode and never
     /// sends EPR_Request. The answer spans Chunks, so this also enables the
     /// chunking layer: another multi-Chunk Message then fails closed at the
@@ -118,21 +119,20 @@ pub trait Limits {
     /// Enter EPR mode and request EPR fixed/AVS supplies within caller limits.
     /// Off by default; informational EPR offers alone do not enable entry.
     const EPR: bool = false;
-    /// Request SPR AVS (PD3, section 6.4.1.3.10): advertise it in
-    /// Sink_Capabilities and the SKEDB, list the Source's SPR AVS ranges and
+    /// Signal AVS support in the SKEDB, list the Source's SPR AVS ranges and
     /// request them. The range ends at 20 V when `MAX_REQUEST_MV` allows it,
     /// else at 15 V, else SPR AVS stays off (Table 4.3).
     const SPR_AVS: bool = false;
-    /// Truthful current SOP Status (Table 6.51), or no responder support.
+    /// Truthful current SOP Status (Table 6.60), or no responder support.
     /// A provider must keep its snapshot stable during a transmission.
     fn status() -> Option<[u8; 7]> {
         None
     }
-    /// Clear only acknowledged OCP/OTP/OVP event flags (Table 6.51), preserving
+    /// Clear only acknowledged OCP/OTP/OVP event flags (Table 6.60), preserving
     /// later events and the real-time CV/CL flag.
     fn status_sent(_block: [u8; 7]) {}
 }
-/// SPR PPS iPpsCLMin; the minimum valid PPS operating current setpoint (1.0 A).
+/// SPR PPS iPpsCLMin, the minimum operating current setpoint (1.0 A, Table 4.7).
 pub const PPS_MIN_MA: u16 = 1_000;
 /// Highest Fixed operational current advertised in Sink_Capabilities: the USB
 /// Type-C cable ceiling of 5 A (a protocol limit, not a caller rating).
@@ -144,9 +144,9 @@ pub const FIXED_SINK_MAX_MA: u32 = 5_000;
 pub fn fixed_request_ma<L: Limits>(pdo_ma: u32) -> u32 {
     pdo_ma.min(L::MAX_CURRENT_MA) / FIXED_CURRENT_UNIT_MA * FIXED_CURRENT_UNIT_MA
 }
-/// Revision Message Data Object (Table 6.31): USB PD Revision 3.2, Version 1.2,
+/// Revision Message Data Object (Table 6.31): USB PD Revision 3.3, Version 1.0,
 /// the specification this port implements. It does not claim EPR/AVS support.
-pub const REVISION_DATA_OBJECT: u32 = 0x3212_0000;
+pub const REVISION_DATA_OBJECT: u32 = 0x3310_0000;
 /// Get_PPS_Status header bits checked by both gates (`& 0xf1ff`): Control,
 /// no Data Objects, PD3, Sink/UFP, type 10100b (section 6.3.20).
 pub const GET_PPS_STATUS_HEADER: u16 = 0x0094;
@@ -172,34 +172,36 @@ const FIXED_RDO_FLAGS_MASK: u32 = 0x0ff0_0000;
 const PPS_RDO_FLAGS_MASK: u32 = 0x0fe0_0180;
 // Fixed current field maximum in mA (Table 6.19: 1023 units of 10 mA).
 const MAX_FIXED_CURRENT_MA: u32 = FIXED_RDO_CURRENT_MASK * FIXED_CURRENT_UNIT_MA;
-// PPS refresh requests must fit this profile's half-timeout interval in ms
-// (section 7.31.12: tPPSTimeout is 10 s).
+// This profile refreshes PPS within half of tPPSRequest (10 s), in ms
+// (section 7.31.16.1, Table 7.10).
 const PPS_REFRESH_MAX_MS: u64 = 5_000;
-// Caller-defined power-mode bits in SKEDB; PPS/AVS bits belong to this profile (Table 6.61).
+// Caller-defined power-mode bits in SKEDB; PPS/AVS bits belong to this profile (Table 6.70).
 const CALLER_POWER_MODES_MASK: u8 = 0b1_1110;
 // Exact response headers, excluding MessageID, for the fixed/PPS sink profile
-// (Message Header Tables 6.2, 6.5, 6.47; Data Block Tables 6.51, 6.58, 6.61).
+// (Message Header Tables 6.2, 6.5, 6.56; Data Block Tables 6.60, 6.67, 6.70).
 const REVISION_RESPONSE_HEADER: u16 = 0x100c;
 const SKEDB_RESPONSE_HEADER: u16 = 0xf08f;
 const STATUS_RESPONSE_HEADER: u16 = 0xb082;
 const ALERT_RESPONSE_HEADER: u16 = 0x1086;
 const PPS_STATUS_RESPONSE_HEADER: u16 = 0xa00c;
+/// Get_Source_Cap excluding MessageID: PD3, Sink/UFP, Control (Tables 6.2, 6.4).
+pub const GET_SOURCE_CAP_HEADER: u16 = 0x0087;
 /// EPR_Get_Source_Cap header bits checked by both gates (`& 0xf1ff`): Extended,
-/// one Data Object, PD3, Sink/UFP, Extended_Control (Tables 6.2, 6.47).
+/// one Data Object, PD3, Sink/UFP, Extended_Control (Tables 6.2, 6.56).
 pub const EPR_GET_SOURCE_CAP_HEADER: u16 = 0x9090;
 /// Its Extended Header (Chunked, Data Size 2) and ECDB (Type 1
-/// EPR_Get_Source_Cap, Data 0), little-endian (Tables 6.48, 6.66, 6.67).
+/// EPR_Get_Source_Cap, Data 0), little-endian (Tables 6.57, 6.71, 6.72).
 pub const EPR_GET_SOURCE_CAP_BODY: [u8; 4] = [0x02, 0x80, 0x01, 0x00];
 /// Chunk request header bits for EPR_Source_Capabilities (`& 0xf1ff`):
-/// Extended, one Data Object, PD3, Sink/UFP, type 10001b (section 6.12.2.1.2.4).
+/// Extended, one Data Object, PD3, Sink/UFP, type 10001b (section 9.1.2.1.2.4).
 pub const EPR_CHUNK_REQUEST_HEADER: u16 = 0x9091;
-/// EPR_Source_Capabilities: Extended plus type 10001b (Table 6.47).
+/// EPR_Source_Capabilities: Extended plus type 10001b (Table 6.56).
 pub const EPR_SOURCE_CAPABILITIES_KIND: u16 = 0x8011;
-/// EPR Capabilities: the 5V Fixed Supply PDO and up to 10 more (section 6.5.15).
+/// EPR Capabilities: the 5V Fixed Supply PDO and up to 10 more (section 6.5.18).
 pub const EPR_OBJECTS: usize = 11;
 
 /// Extended Header of a request for Chunk `chunk`: Chunked, Request Chunk,
-/// Data Size 0 (Table 6.48); 00h padding completes the Data Object.
+/// Data Size 0 (Table 6.57); 00h padding completes the Data Object.
 pub const fn epr_chunk_request(chunk: u8) -> [u8; 4] {
     let header = EXTENDED_CHUNKED | EXTENDED_REQUEST_CHUNK | ((chunk as u16) << 11);
     let [low, high] = header.to_le_bytes();
@@ -215,7 +217,7 @@ pub enum EprChunk {
 }
 
 /// Chunk `chunk` of the expected EPR_Source_Capabilities answer, for a Data
-/// Block that fits [`EPR_OBJECTS`] (Table 6.48, sections 6.5.15, 6.12.2.1.2);
+/// Block that fits [`EPR_OBJECTS`] (Table 6.57, sections 6.5.18, 9.1.2.1.2);
 /// `None` when `bytes` are not exactly that Chunk.
 pub fn epr_chunk(bytes: &[u8], chunk: u8) -> Option<EprChunk> {
     let [h0, h1, e0, e1, ..] = *bytes else {
@@ -246,14 +248,14 @@ pub fn epr_chunk(bytes: &[u8], chunk: u8) -> Option<EprChunk> {
     })
 }
 
-/// The Source's EPR offer in this session (EPR_Get_Source_Cap, section 6.5.14.1).
+/// The Source's EPR offer in this session (EPR_Get_Source_Cap, section 6.5.17.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EprOffer {
     NotAsked,
     /// Requested; sent when Ready next allows.
     Asked,
     /// EPR_Source_Capabilities object positions 1 to 11 as received; 0 is
-    /// padding or absent (section 6.5.15.1).
+    /// padding or absent (section 6.5.18).
     Received([u32; EPR_OBJECTS]),
     /// No answer before SenderResponseTimer, or the AMS was interrupted.
     NoAnswer,
@@ -262,15 +264,15 @@ pub enum EprOffer {
     NotSent,
 }
 
-// Single Chunk 0 headers for 24-byte SKEDB and 4-byte PPSSDB (Table 6.48).
+// Single Chunk 0 headers for 24-byte SKEDB and 4-byte PPSSDB (Table 6.57).
 const SKEDB_CHUNK_HEADER: [u8; 2] = [0x18, 0x80];
 const PPS_STATUS_CHUNK_HEADER: u16 = 0x8004;
-// Extended Header bit 9 is Reserved and ignored (Table 6.48).
+// Extended Header bit 9 is Reserved and ignored (Table 6.57).
 const EXTENDED_DEFINED_FIELDS_MASK: u16 = !(1 << 9);
 // MessageID field bits 11..9 (Table 6.2).
 const MESSAGE_ID_FIELD_MASK: u16 = 0x0e00;
-// SOP SDB defined input/event flags and power status fields (Table 6.51).
-const STATUS_INPUT_MASK: u8 = 0x1e;
+// SOP SDB defined input/event flags and power status fields (Table 6.60).
+const STATUS_INPUT_MASK: u8 = 0x3e; // Present Input bits 1..5 include VCONN Powered.
 const STATUS_EVENT_MASK: u8 = 0x1e;
 const STATUS_POWER_MASK: u8 = 6;
 const STATUS_OVER_TEMPERATURE: u8 = 6;
@@ -280,7 +282,7 @@ const STATUS_OVP: u8 = 1 << 3;
 const BIST_CARRIER_MODE: u32 = 0b0101;
 const BIST_TEST_DATA_MODE: u32 = 0b1000;
 
-/// Transmit-side SDB validation (Table 6.51): no reserved bits or Source-only
+/// Transmit-side SDB validation (Table 6.60): no reserved bits or Source-only
 /// Power Status; OTP and over-temperature must agree. Providers own the
 /// truthfulness of defined Event Flags (CV/CL is ignored outside PPS mode).
 pub fn sink_status_valid(block: [u8; 7]) -> bool {
@@ -307,7 +309,7 @@ pub fn sink_alert_valid(ado: u32, block: [u8; 7]) -> bool {
         && (ado & (1 << 28) == 0 || block[4] != 0)
 }
 
-/// Decoded PPS Status Data Block (section 6.5.13, Table 6.58). None of the
+/// Decoded PPS Status Data Block (section 6.5.13, Table 6.67). None of the
 /// fields is Static: each is a snapshot taken when the Source answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PpsStatus {
@@ -348,15 +350,15 @@ pub enum ReadyResponse {
     Ignore,
     /// PD3 Alert: inform caller policy, no response (PE_SNK_Source_Alert_Received).
     Alert,
-    /// PD3 Not_Supported, or PD2 Reject (Table 7.1; PD2 V1.3 section 6.8.1).
+    /// PD3 Not_Supported, or PD2 Reject (Table 7.1; section 6.1.3).
     Unsupported,
     /// Reject at either revision:
     /// - DR_Swap (section 7.12.1 "Shall respond by sending an Accept Message, a
-    ///   Wait Message or a Reject Message"; PD2 V1.3 section 6.3.9). This UFP-only
+    ///   Wait Message or a Reject Message"). This UFP-only
     ///   sink never changes Data Role and never enters SOP Modal Operation, so the
-    ///   section 6.3.9 Hard Reset does not apply.
+    ///   Hard Reset for active Alternate Modes (section 7.12.1) does not apply.
     /// - VCONN_Swap (section 7.13: Reject by a recipient "that is not presently
-    ///   the VCONN Source"; PD2 V1.3 section 6.3.11). Valid only while this port
+    ///   the VCONN Source"). Valid only while this port
     ///   does not source VCONN; the PHY checks that independently.
     Reject,
     /// A Chunk of a multi-Chunk Message: Not_Supported after
@@ -389,12 +391,12 @@ pub fn ready_response(revision: u8, header: u16, body: &[u8]) -> ReadyResponse {
         let Some(extended) = extended.filter(|_| pd3) else {
             return ReadyResponse::Policy;
         };
-        let chunk = (extended >> 11) & 0xf; // Chunk Number bits 14..11, Table 6.48.
+        let chunk = (extended >> 11) & 0xf; // Chunk Number bits 14..11, Table 6.57.
         let size = extended & EXTENDED_SIZE_MASK;
         return if extended & EXTENDED_CHUNKED == 0 {
             ReadyResponse::Unsupported
         } else if chunk > 9 {
-            ReadyResponse::Ignore // Table 6.48: Invalid Chunk Number.
+            ReadyResponse::Ignore // Table 6.57: Invalid Chunk Number.
         } else if extended & EXTENDED_REQUEST_CHUNK != 0 {
             ReadyResponse::Unsupported // Chunk request with nothing being sent.
         } else if chunk > 0 || size > MAX_CHUNK_BYTES {
@@ -435,19 +437,19 @@ pub fn ready_response(revision: u8, header: u16, body: &[u8]) -> ReadyResponse {
 }
 
 /// BIST request received while an explicit contract is idle in PE_SNK_Ready
-/// (section 6.4.3, Table 6.23; PD2 V1.3 section 6.4.3, Tables 5-29 and 6-17).
+/// (section 6.4.3, Table 6.23).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BistRequest {
-    /// GoodCRC only: not at vSafe5V (section 9.2.26.4; PD2 V1.3 section 6.4.3
-    /// "Shall be Ignored"), Shared Test Mode Entry/Exit (shared-capacity Source
+    /// GoodCRC only: not at vSafe5V (section 9.2.28), Shared Test
+    /// Mode Entry/Exit (shared-capacity Source
     /// ports only), a BFSK-only PD2 mode, or an Invalid mode.
     Ignore,
     /// BIST Test Data (1000b): after the GoodCRC send nothing but GoodCRC until
-    /// Hard Reset (section 6.4.3.1, PE_BIST_Test_Mode section 9.2.26.4.2.1).
+    /// Hard Reset (section 6.4.3.1, PE_BIST_Test_Mode section 9.2.28.2.1).
     TestData,
     /// BIST Carrier Mode (0101b; PD2 Carrier Mode 2), section 5.4.1: carrier
     /// for tBISTContMode, then PE_SNK_Transition_to_default without Hard Reset
-    /// (section 9.2.26.4.1.1): only fresh Source_Capabilities may follow.
+    /// (section 9.2.28.1.1): only fresh Source_Capabilities may follow.
     CarrierMode,
 }
 
@@ -469,7 +471,7 @@ pub fn bist_request(header: u16, bdo: u32, contract_object: u8) -> BistRequest {
     }
 }
 
-/// Sink Capabilities Extended Data Block (section 6.5.16, Table 6.61), derived
+/// Sink Capabilities Extended Data Block (section 6.5.16, Table 6.70), derived
 /// only from the caller's request limits. `None` for invalid limits.
 ///
 /// - VID, PID, XID and FW/HW versions from [`Limits::SINK_IDENTITY`].
@@ -477,9 +479,9 @@ pub fn bist_request(header: u16, bdo: u32, contract_object: u8) -> BistRequest {
 ///   compliance, no touch-temperature standard and no batteries are claimed
 ///   (this Sink has none to report).
 /// - Sink Modes: caller `SINK_POWER_MODES` (bits 1..4) plus PPS supported,
-///   and AVS supported when [`Limits::SPR_AVS`] is on.
+///   and AVS supported for usable SPR AVS or EPR.
 /// - SPR PDPs from [`spr_pdps`].
-/// - EPR PDPs 0: not EPR capable (section 6.5.16.1/6.5.16.2).
+/// - EPR PDPs from [`epr_pdps`] when EPR is enabled, otherwise zero.
 pub fn sink_capabilities_extended<L: Limits>() -> Option<[u8; 24]> {
     let (minimum, operational, maximum) = spr_pdps::<L>()?;
     let mut block = [0; 24];
@@ -497,7 +499,7 @@ pub fn sink_capabilities_extended<L: Limits>() -> Option<[u8; 24]> {
     block[20] = maximum;
     if L::EPR {
         let (minimum, operational, maximum) = epr_pdps::<L>()?;
-        block[17] |= 1 << 5; // AVS supported, Table 6.61.
+        block[17] |= 1 << 5; // AVS supported, Table 6.70.
         block[21] = minimum;
         block[22] = operational;
         block[23] = maximum;
@@ -591,10 +593,11 @@ pub fn pps_ceiling_ma<L: Limits>(mv: u16) -> u16 {
 ///   Dual-Role Data and Fast Role Swap clear (the library is a Sink only);
 /// - the other fixed targets in ascending voltage at the same current;
 /// - PD3 only (APDOs do not exist in PD2): one PPS APDO (Table 6.14) from 5 V to
-///   the PPS ceiling at [`pps_ceiling_ma`] there, which keeps it within the SPR
-///   Sink Maximum PDP (section 3.4.2, Sink Capabilities rule 4);
-/// - with [`Limits::SPR_AVS`], one SPR AVS APDO (Table 6.15) to the AVS ceiling
-///   at [`avs_request_ma`] for a 5 A Source at 15 V and, for the 20 V range, 20 V.
+///   the PPS ceiling at [`pps_ceiling_ma`] there (section 3.4.2, Sink Capabilities
+///   rule 3). This profile keeps the advertised power within the SPR Sink Maximum PDP.
+///
+/// Section 6.4.1.3.10 prohibits the SPR AVS Sink APDO. Support is signaled
+/// in the SKEDB instead, including when generating the EPR SPR prefix.
 ///
 /// Returns the objects and their count; `None` for invalid limits.
 pub fn sink_capabilities<L: Limits>(pd3: bool) -> Option<([u32; MAX_OBJECTS], usize)> {
@@ -617,33 +620,14 @@ pub fn sink_capabilities<L: Limits>(pd3: bool) -> Option<([u32; MAX_OBJECTS], us
         })
         .min()
     {
-        // Leave room for the PPS and SPR AVS APDOs.
-        if count + 1 + usize::from(avs_ceiling_mv::<L>() != 0) == MAX_OBJECTS {
-            return None;
-        }
-        objects[count] = ((mv / FIXED_VOLTAGE_UNIT_MV) << 10) | current;
+        *objects.get_mut(count)? = ((mv / FIXED_VOLTAGE_UNIT_MV) << 10) | current;
         count += 1;
         last = mv;
     }
     let pps_mv = pps_ceiling_mv::<L>();
-    let avs_mv = avs_ceiling_mv::<L>();
-    if pd3 && avs_mv != 0 {
-        let unit = |mv: u32| {
-            u32::from(avs_request_ma::<L>(AVS_PDO_MAX_MA as u16, mv as u16))
-                / AVS_PDO_CURRENT_UNIT_MA
-        };
-        let high = if avs_mv == SPR_AVS_MAX_MV {
-            unit(SPR_AVS_MAX_MV)
-        } else {
-            0
-        };
-        objects[count] = AVS_APDO_TYPE | (unit(SPR_AVS_15V_MAX_MV) << 10) | high;
-        count += 1;
-    }
-    // Section 6.4.1.4: SPR AVS precedes PPS in both the SPR and EPR prefix.
     if pd3 && L::MIN_PPS_MV <= VSAFE5V_MV && pps_mv >= VSAFE5V_MV {
         let ma = pps_ceiling_ma::<L>(pps_mv as u16) as u32;
-        objects[count] = PPS_APDO_TYPE
+        *objects.get_mut(count)? = PPS_APDO_TYPE
             | ((pps_mv / PPS_PDO_VOLTAGE_UNIT_MV) << 17)
             | ((VSAFE5V_MV / PPS_PDO_VOLTAGE_UNIT_MV) << 8)
             | (ma / PPS_CURRENT_UNIT_MA);
@@ -886,7 +870,7 @@ pub fn request_fixed<L: Limits>(
     if first.raw_voltage() as u32 * FIXED_VOLTAGE_UNIT_MV != VSAFE5V_MV {
         return Err(Error::UnsafeCapabilities);
     }
-    // The first Fixed Supply object at exactly the target voltage (Table 6.9),
+    // The first Fixed Supply object at exactly the target voltage (Tables 6.8, 6.10),
     // compared in its raw 50 mV units.
     let Some((index, pdo)) = capabilities
         .pdos()
@@ -1082,7 +1066,7 @@ impl Target {
         }
     }
     fn is_spr(self) -> bool {
-        // PD 3.2 Table 4.2: SPR PPS reaches 21 V. APDO positions, not
+        // Table 4.2: SPR PPS reaches 21 V. APDO positions, not
         // the fixed 20 V ceiling, distinguish SPR from EPR (§6.4.2.1.5).
         match self.supply {
             Supply::Fixed => u32::from(self.mv) <= SPR_FIXED_MAX_MV,
@@ -1100,6 +1084,15 @@ impl Target {
         }
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourceRefresh {
+    Idle,
+    // Count only unsent attempts, never retry a transmitted request.
+    Due(u8),
+    Armed(u8),
+    Sent,
+}
+
 /// Explicit confirmed targets and absolute PPS refreshes, consumed only while
 /// native RX is parked between complete transactions. One owner, no allocation.
 pub struct Selection<L: Limits> {
@@ -1133,10 +1126,10 @@ pub struct Selection<L: Limits> {
     pps_status_at_ms: Cell<Option<u64>>,
     pps_status_deferrals: Cell<u8>,
     pps_status: Cell<Option<PpsStatus>>,
-    // Information requests: due time of the next, its index in QUERIES, its
-    // unsent attempts, and what the Source answered so far.
+    // Information requests: due time, earliest repeat after Not_Supported,
+    // unsent attempts and answers. Unrelated initial queries may run immediately.
     query_at_ms: Cell<Option<u64>>,
-    query_index: Cell<u8>,
+    query_repeat_at_ms: Cell<u64>,
     query_deferrals: Cell<u8>,
     // An Alert with a non-Battery event asked for Get_Status (section 7.14.1).
     status_requested: Cell<bool>,
@@ -1146,10 +1139,11 @@ pub struct Selection<L: Limits> {
     partner: Cell<PartnerInfo>,
     port_requested: Cell<bool>,
     dual_role_power: Cell<bool>,
-    // The Source's first PDO set EPR Mode Capable (Table 6.9), and its EPR offer.
+    // The Source's first PDO set EPR Mode Capable (Table 6.8), and its EPR offer.
     epr_capable: Cell<bool>,
     epr_offer: Cell<EprOffer>,
     epr_deferrals: Cell<u8>,
+    source_refresh: Cell<SourceRefresh>,
     epr_state: Cell<EprState>,
     epr_target: Cell<Option<Target>>,
     epr_exit: Cell<bool>,
@@ -1196,7 +1190,7 @@ impl<L: Limits> Selection<L> {
             pps_status_deferrals: Cell::new(0),
             pps_status: Cell::new(None),
             query_at_ms: Cell::new(None),
-            query_index: Cell::new(0),
+            query_repeat_at_ms: Cell::new(0),
             query_deferrals: Cell::new(0),
             status_requested: Cell::new(false),
             sink_alert_events: Cell::new(0),
@@ -1208,6 +1202,7 @@ impl<L: Limits> Selection<L> {
             epr_capable: Cell::new(false),
             epr_offer: Cell::new(EprOffer::NotAsked),
             epr_deferrals: Cell::new(0),
+            source_refresh: Cell::new(SourceRefresh::Idle),
             epr_state: Cell::new(EprState::Spr),
             epr_target: Cell::new(None),
             epr_exit: Cell::new(false),
@@ -1248,12 +1243,13 @@ impl<L: Limits> Selection<L> {
         self.dual_role_power.set(false);
         self.epr_capable.set(false);
         self.epr_offer.set(EprOffer::NotAsked);
+        self.source_refresh.set(SourceRefresh::Idle);
         self.epr_state.set(EprState::Spr);
         self.epr_target.set(None);
         self.epr_exit.set(false);
         self.epr_enter_armed.set(false);
         self.epr_exit_armed.set(false);
-        self.query_index.set(0);
+        self.query_repeat_at_ms.set(0);
         self.query_deferrals.set(0);
         self.status_requested.set(false);
         self.options
@@ -1332,6 +1328,13 @@ impl<L: Limits> Selection<L> {
                 .saturating_add(L::SESSION_POLICY.retry_delay_ms),
         ));
     }
+    fn negative_response(&self) {
+        self.wait_until_ms.set(Some(
+            self.now_ms
+                .get()
+                .saturating_add(L::SESSION_POLICY.retry_delay_ms.max(AMS_REPEAT_MS)),
+        ));
+    }
     fn waiting(&self) -> bool {
         self.wait_until_ms
             .get()
@@ -1384,6 +1387,33 @@ impl<L: Limits> Selection<L> {
         self.pending
             .set(Some(Target::fixed(VSAFE5V_MV as u16, L::REQUEST_MA as u16)));
         true
+    }
+    // Entry failures leave the existing SPR contract in force.
+    fn in_spr(&self) -> bool {
+        !matches!(
+            self.epr_state.get(),
+            EprState::Active | EprState::Entering | EprState::Exiting
+        )
+    }
+    // Update Power Capabilities (section 6.4.5.6, Table 7.9). A matching
+    // answer goes through normal capability evaluation for the same target.
+    fn request_source_refresh(&self) {
+        if self.peer_revision.get() == 2
+            && self.in_spr()
+            && self.established.get().is_some_and(Target::is_spr)
+            && self.source_refresh.get() == SourceRefresh::Idle
+        {
+            self.source_refresh.set(SourceRefresh::Due(0));
+            if let Some(waker) = self.waker.borrow().as_ref() {
+                waker.wake_by_ref();
+            }
+        }
+    }
+    /// True only while dispatching the reviewed SPR Get_Source_Cap AMS start.
+    pub fn source_refresh_armed(&self) -> bool {
+        matches!(self.source_refresh.get(), SourceRefresh::Armed(_))
+            && self.in_spr()
+            && self.established.get() == Some(self.target.get())
     }
     /// Ask for the Source's EPR offer once more, from an established PD3
     /// contract with an EPR Mode capable Source ([`Limits::EPR_OFFER`]).
@@ -1465,10 +1495,8 @@ impl<L: Limits> Selection<L> {
     }
     /// Explicit discovery, only from PD3 fixed 5V; never from PPS.
     pub fn request_cable(&self) -> bool {
-        if matches!(
-            self.epr_state.get(),
-            EprState::Active | EprState::Entering | EprState::Exiting
-        ) || self.target.get() != Target::fixed(VSAFE5V_MV as u16, L::REQUEST_MA as u16)
+        if !self.in_spr()
+            || self.target.get() != Target::fixed(VSAFE5V_MV as u16, L::REQUEST_MA as u16)
             || self.candidate.get() != self.target.get()
             || self.peer_revision.get() != 2
             || self.has_pending()
@@ -1504,6 +1532,12 @@ impl<L: Limits> Selection<L> {
         }
     }
     fn advertise(&self, capabilities: &source_capabilities::SourceCapabilities) {
+        // A refreshed SPR offer can withdraw EPR support. Do not combine
+        // it with stale objects or send a queued EPR_Get_Source_Cap.
+        self.epr_capable.set(capabilities.epr_mode_capable());
+        if !self.epr_capable.get() {
+            self.epr_offer.set(EprOffer::NotAsked);
+        }
         let combined;
         let capabilities = if L::EPR
             && capabilities.pdos().len() <= MAX_OBJECTS
@@ -1619,7 +1653,6 @@ impl<L: Limits> Selection<L> {
         }
         // Dual-Role Power of the Fixed 5V Source PDO (Table 6.8).
         self.dual_role_power.set(capabilities.dual_role_power());
-        self.epr_capable.set(capabilities.epr_mode_capable());
         self.options.set(options);
         self.range_max_mv.set(range_max_mv);
         self.pps_max_ma.set(pps_max_ma);
@@ -2136,12 +2169,8 @@ impl<L: Limits> DevicePolicyManager for Policy<'_, '_, L> {
             trace.alerts_received = trace.alerts_received.saturating_add(1);
             trace.last_alert = Some(alert_data_object);
         }
-        // PE_SNK_Source_Alert_Received (section 9.2.8.2.1): the DPM requests
-        // status for a non-Battery event (section 7.14.1 Should).
-        if alert_wants_status(alert_data_object)
-            && let Some(selection) = self.shared.borrow().selection
-        {
-            selection.status_requested.set(true);
+        if let Some(selection) = self.shared.borrow().selection {
+            selection.source_alert(alert_data_object);
         }
     }
 
@@ -2151,10 +2180,12 @@ impl<L: Limits> DevicePolicyManager for Policy<'_, '_, L> {
     ) -> request::PowerSource {
         let selection = self.shared.borrow().selection;
         if let Some(selection) = selection {
+            selection.source_refresh.set(SourceRefresh::Idle);
             // A fresh Source_Capabilities starts a new negotiation, unlike the
             // Ready event callback which also refreshes the preview options.
             selection.rejected.set(false);
-            selection.wait_until_ms.set(None);
+            // A source-initiated negotiation is not a repeat of our AMS.
+            // It must not cancel a pending minimum interval for our own starts.
             selection.begin_request();
             selection.advertise(capabilities);
         }
@@ -2170,7 +2201,7 @@ impl<L: Limits> DevicePolicyManager for Policy<'_, '_, L> {
             Target::fixed(L::TARGET_MV as u16, L::REQUEST_MA as u16),
             |selection| selection.target.get(),
         );
-        // APDOs do not exist in PD2 (Table 6.7).
+        // Only request APDOs (Table 6.7) at the PD3 revision.
         if target.supply != Supply::Fixed && selection.is_none_or(|s| s.peer_revision.get() != 2) {
             self.shared.borrow_mut().fail(Error::UnsafeCapabilities);
             return pending().await;
@@ -2223,7 +2254,7 @@ impl<L: Limits> DevicePolicyManager for Policy<'_, '_, L> {
                         selection.next_pps_ms.set(None);
                         selection.pps_status_at_ms.set(None);
                     } else if previous != Some(selection.target.get()) {
-                        // Section 7.16: query once per new PPS contract, never per refresh.
+                        // This profile queries PPS status (section 7.16) once per new contract.
                         selection.pps_status_at_ms.set(Some(
                             selection
                                 .now_ms
@@ -2232,8 +2263,7 @@ impl<L: Limits> DevicePolicyManager for Policy<'_, '_, L> {
                         ));
                         selection.pps_status_deferrals.set(0);
                     }
-                    // Information requests once per session, from its first contract;
-                    // they do not exist in PD2 (Table 6.5).
+                    // Start the PD3 information requests (Table 7.4) at the first contract.
                     if previous.is_none() {
                         if selection.peer_revision.get() == 2 {
                             selection.query_at_ms.set(Some(
@@ -2291,9 +2321,7 @@ impl<L: Limits> DevicePolicyManager for Policy<'_, '_, L> {
             if response == ControlMessageType::Reject {
                 selection.rejected.set(true);
             }
-            if response == ControlMessageType::Wait {
-                selection.cool_down();
-            }
+            selection.negative_response();
         }
         state.selected = state.established.clone();
         false // Optional Wait retries require a new explicit confirmation.
@@ -2339,6 +2367,8 @@ impl<L: Limits> DevicePolicyManager for Policy<'_, '_, L> {
         if let Some(selection) = state.selection {
             if let PpsStatusOutcome::Status(block) = outcome {
                 selection.pps_status.set(Some(PpsStatus::decode(block)));
+            } else if outcome == PpsStatusOutcome::NotSupported {
+                selection.negative_response();
             }
             let deferrals = selection.pps_status_deferrals.get() + 1;
             if outcome == PpsStatusOutcome::Deferred
@@ -2402,7 +2432,15 @@ impl<L: Limits> DevicePolicyManager for Policy<'_, '_, L> {
                 selection.cool_down();
             }
             QueryOutcome::Deferred => selection.finish_query(query, Answer::Deferred),
-            QueryOutcome::NotSupported => selection.finish_query(query, Answer::NotSupported),
+            QueryOutcome::NotSupported => {
+                selection
+                    .query_repeat_at_ms
+                    .set(selection.now_ms.get().saturating_add(AMS_REPEAT_MS));
+                selection.finish_query(query, Answer::NotSupported);
+                if selection.status_requested.get() && query == PartnerQuery::Status {
+                    selection.delay_query_repeat();
+                }
+            }
             QueryOutcome::Nak => selection.finish_query(query, Answer::Nak),
             QueryOutcome::Busy => selection.finish_query(query, Answer::Busy),
             QueryOutcome::Timeout => selection.finish_query(query, Answer::Timeout),
@@ -2411,12 +2449,19 @@ impl<L: Limits> DevicePolicyManager for Policy<'_, '_, L> {
     }
 
     // PE_SNK_Get_Source_Cap exit with EPR_Source_Capabilities, in SPR Mode:
-    // informational only, no EPR_Request (section 6.5.14.1).
+    // informational only, no EPR_Request (section 6.5.17.1).
     fn inform(
         &mut self,
         capabilities: &source_capabilities::SourceCapabilities,
         info: Info,
     ) -> impl Future<Output = ()> {
+        if matches!(info, Info::GetSourceCapTimeout)
+            && let Some(selection) = self.shared.borrow().selection
+            && selection.source_refresh.get() == SourceRefresh::Sent
+        {
+            // Retire the request before Ready can receive an unrelated message.
+            selection.source_refresh.set(SourceRefresh::Idle);
+        }
         if matches!(info, Info::None) {
             let mut state = self.shared.borrow_mut();
             if core::mem::take(&mut state.epr_pending) {
@@ -2436,7 +2481,7 @@ impl<L: Limits> DevicePolicyManager for Policy<'_, '_, L> {
         selection.advertise(capabilities);
         {
             // PE_SNK_Get_Source_Cap ended back in Ready without the answer
-            // (SenderResponseTimer, section 8.3.3.3.12).
+            // (SenderResponseTimer, section 9.2.4.12).
             let mut state = self.shared.borrow_mut();
             if core::mem::take(&mut state.epr_query) | core::mem::take(&mut state.epr_pending) {
                 state.epr_chunk = 0;
@@ -2448,10 +2493,12 @@ impl<L: Limits> DevicePolicyManager for Policy<'_, '_, L> {
             if !selection.rx_idle.get() || selection.waiting() {
                 return Poll::Pending;
             }
+            let mut state = self.shared.borrow_mut();
+            let ready_for_query = state.established.is_some()
+                && state.query_pending.is_none()
+                && !state.pps_status_pending;
             if selection.cable_pending.get() {
-                let established = self
-                    .shared
-                    .borrow()
+                let established = state
                     .trace
                     .is_some_and(|trace| trace.borrow().contract.is_some());
                 if !established {
@@ -2462,7 +2509,7 @@ impl<L: Limits> DevicePolicyManager for Policy<'_, '_, L> {
                 selection.set_rx_idle(false);
                 return Poll::Ready(Event::DiscoverCable);
             }
-            if self.shared.borrow().epr_active
+            if state.epr_active
                 && selection.epr_exit.get()
                 && selection.established_target().is_some_and(Target::is_spr)
                 && !selection.request_in_flight()
@@ -2478,11 +2525,7 @@ impl<L: Limits> DevicePolicyManager for Policy<'_, '_, L> {
                 None if selection.refresh_due() => selection.target.get(),
                 None if selection.sink_alert_due() => {
                     let ado = selection.sink_alert_events.get();
-                    let mut state = self.shared.borrow_mut();
-                    if state.established.is_none()
-                        || state.query_pending.is_some()
-                        || state.pps_status_pending
-                    {
+                    if !ready_for_query {
                         return Poll::Pending;
                     }
                     // A prior Status may already have cleared its SDB flags;
@@ -2497,7 +2540,6 @@ impl<L: Limits> DevicePolicyManager for Policy<'_, '_, L> {
                     return Poll::Ready(Event::SendSinkAlert(ado));
                 }
                 None if selection.pps_status_due() => {
-                    let mut state = self.shared.borrow_mut();
                     if state.established.is_none() || state.pps_status_pending {
                         return Poll::Pending;
                     }
@@ -2505,12 +2547,20 @@ impl<L: Limits> DevicePolicyManager for Policy<'_, '_, L> {
                     selection.set_rx_idle(false);
                     return Poll::Ready(Event::GetPpsStatus);
                 }
+                None if let SourceRefresh::Due(attempts) = selection.source_refresh.get()
+                    && selection.in_spr()
+                    && !selection.request_in_flight()
+                    && !selection.cable_active.get() =>
+                {
+                    if state.epr_active || !ready_for_query {
+                        return Poll::Pending;
+                    }
+                    selection.source_refresh.set(SourceRefresh::Armed(attempts));
+                    selection.set_rx_idle(false);
+                    return Poll::Ready(Event::RequestSprSourceCapabilities);
+                }
                 None if selection.epr_offer_due() => {
-                    let mut state = self.shared.borrow_mut();
-                    if state.established.is_none()
-                        || state.query_pending.is_some()
-                        || state.pps_status_pending
-                    {
+                    if !ready_for_query {
                         return Poll::Pending;
                     }
                     state.epr_query = true;
@@ -2519,14 +2569,10 @@ impl<L: Limits> DevicePolicyManager for Policy<'_, '_, L> {
                     return Poll::Ready(Event::RequestEprSourceCapabilities);
                 }
                 None if selection.query_due() => {
-                    let mut state = self.shared.borrow_mut();
                     let Some(query) = selection.next_query() else {
                         return Poll::Pending;
                     };
-                    if state.established.is_none()
-                        || state.query_pending.is_some()
-                        || state.pps_status_pending
-                    {
+                    if !ready_for_query {
                         return Poll::Pending;
                     }
                     state.query = Some(query);
@@ -2547,7 +2593,7 @@ impl<L: Limits> DevicePolicyManager for Policy<'_, '_, L> {
                 None => return Poll::Pending,
             };
             let needs_epr = !target.is_spr();
-            if needs_epr && !self.shared.borrow().epr_active {
+            if needs_epr && !state.epr_active {
                 if !L::EPR || !selection.epr_capable() {
                     return Poll::Pending;
                 }
@@ -2559,10 +2605,10 @@ impl<L: Limits> DevicePolicyManager for Policy<'_, '_, L> {
                     epr_pdps::<L>().map_or(0, |(_, operational, _)| operational),
                 ));
             }
-            if self.shared.borrow().epr_active && !needs_epr {
+            if state.epr_active && !needs_epr {
                 selection.epr_exit.set(true);
             }
-            let requested = if self.shared.borrow().epr_active {
+            let requested = if state.epr_active {
                 request_epr::<L>(capabilities, target)
             } else {
                 target.request::<L>(capabilities)
@@ -2573,7 +2619,7 @@ impl<L: Limits> DevicePolicyManager for Policy<'_, '_, L> {
                     selection.begin_request();
                     selection.set_rx_idle(false);
                     // Target::request only constructs fixed, PPS or SPR AVS requests.
-                    self.shared.borrow_mut().selected = Some(Contract {
+                    state.selected = Some(Contract {
                         capabilities: capabilities.clone(),
                         request: ReviewedRdo(
                             request_raw(&request)
@@ -2583,7 +2629,7 @@ impl<L: Limits> DevicePolicyManager for Policy<'_, '_, L> {
                     Poll::Ready(Event::RequestPower(request))
                 }
                 _ => {
-                    self.shared.borrow_mut().fail(Error::UnsafeCapabilities);
+                    state.fail(Error::UnsafeCapabilities);
                     Poll::Pending
                 }
             }
@@ -2650,6 +2696,16 @@ impl<L: Limits> EprDevicePolicyManager for Policy<'_, '_, L> {
         }
         state.protocol_error();
     }
+    async fn epr_mode_entry_not_supported(&mut self) {
+        // Section 9.2.27.2.1: no ACK, no mode change, no reset. The existing
+        // SPR contract remains valid; another entry needs a new confirmation.
+        if let Some(selection) = self.shared.borrow().selection {
+            selection.epr_state.set(EprState::NotSupported);
+            selection.epr_enter_armed.set(false);
+            selection.epr_target.set(None);
+            selection.negative_response();
+        }
+    }
     async fn epr_mode_entry_aborted(&mut self, deferred: bool) {
         let mut state = self.shared.borrow_mut();
         state.epr_wire = EprWire::new();
@@ -2673,7 +2729,7 @@ impl<L: Limits> EprDevicePolicyManager for Policy<'_, '_, L> {
             for raw in objects.into_iter().take(count) {
                 let pdo = match raw & PPS_APDO_TYPE_MASK {
                     0xd000_0000 => SinkPowerDataObject::EprAvs(raw),
-                    0xc000_0000 | 0xe000_0000 => SinkPowerDataObject::Pps(SprPps(raw)),
+                    PPS_APDO_TYPE => SinkPowerDataObject::Pps(SprPps(raw)),
                     _ => SinkPowerDataObject::FixedSupply(FixedSupply(raw)),
                 };
                 caps.0.push(pdo).ok();

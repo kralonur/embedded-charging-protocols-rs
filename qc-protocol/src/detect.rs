@@ -7,7 +7,7 @@ use crate::qc3::{Continuous, STEP_MV, Step};
 
 /// Longest time a power supply may take to reach a new output, in ms: USB PD
 /// tPSTransition, SPR maximum (USB Power Delivery Specification Revision
-/// 3.2, Version 1.2, Time Values). Quick Charge publishes no such bound; the
+/// 3.3, Version 1.0, Table 7.10). Quick Charge publishes no such bound; the
 /// same supplies meet this one for PD.
 const PS_TRANSITION_MS: u64 = 550;
 /// A request whose output has not moved past halfway by then was ignored.

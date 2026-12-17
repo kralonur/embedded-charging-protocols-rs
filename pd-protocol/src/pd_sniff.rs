@@ -1,7 +1,7 @@
 //! Receive-only PD bus log for a passive passthrough sniffer: message labels and
 //! fixed-width text. CC sampling belongs to the PHY adapter. Pure decoding; it never builds, sends or
-//! acknowledges a message. Codes: USB PD R3.2 V1.2 Tables 6.4 (control), 6.5
-//! (data), 6.47 (extended). Fields: Tables 6.9..6.16 (PDOs), 6.19/6.21 (RDOs).
+//! acknowledges a message. Codes: USB PD R3.3 V1.0 Tables 6.4 (control), 6.5
+//! (data), 6.56 (extended). Fields: Tables 6.8–6.17 (PDOs), 6.19–6.22 (RDOs).
 
 use crate::pd_constants::*;
 use usbpd::protocol_layer::message::header::ControlMessageType;
@@ -92,7 +92,7 @@ impl Entry {
 
 fn decode_request(rdo: u32, pdo: Option<u32>) -> Supply {
     match pdo {
-        // Fixed PDO (Table 6.9/6.10) with a Fixed RDO (Table 6.19).
+        // Fixed PDO (Tables 6.8, 6.10) with a Fixed RDO (Table 6.19).
         Some(p) if p >> 30 == 0 => Supply::Fixed {
             mv: ((p >> 10) & 0x3ff) * FIXED_VOLTAGE_UNIT_MV,
             ma: ((rdo >> 10) & 0x3ff) * FIXED_CURRENT_UNIT_MA,
@@ -370,7 +370,7 @@ pub fn describe(entry: &Entry) -> [u8; 24] {
     };
     row.text(b" ");
     if header & 0x8000 != 0 {
-        // Extended header (Table 6.48): Data Size, Chunk Number, Request Chunk.
+        // Extended header (Table 6.57): Data Size, Chunk Number, Request Chunk.
         let ext = entry.word;
         row.decimal(ext & u32::from(EXTENDED_SIZE_MASK)).text(b"B");
         let chunk = (ext >> 11) & 0xf;
@@ -386,7 +386,7 @@ pub fn describe(entry: &Entry) -> [u8; 24] {
             1 | 4 => {
                 row.text(b"N").decimal(objects as u32);
             }
-            // VDM header (Table 6.29): SVID and command.
+            // Structured VDM header (Table 6.33): SVID and command.
             15 => {
                 row.hex(entry.word >> 16, 4)
                     .text(b":")
@@ -413,7 +413,7 @@ pub fn describe(entry: &Entry) -> [u8; 24] {
     row.bytes
 }
 
-/// One advertised PDO, decoded from its bit layout (Tables 6.9..6.16).
+/// One advertised PDO, decoded from its bit layout (Tables 6.8–6.16).
 pub fn describe_pdo(index: usize, raw: u32) -> [u8; 24] {
     let mut row = Row::new();
     row.decimal(index as u32 + 1).text(b" ");
@@ -506,7 +506,7 @@ pub fn describe_sink_pdo(index: usize, raw: u32) -> [u8; SINK_PDO_COLUMNS] {
 }
 
 /// Sink flags and operational current use Sink layouts (Tables 6.9–6.12, 6.14,
-/// 6.15 and 6.17).
+/// 6.17; legacy SPR AVS uses Table 6.15 per section 6.4.1.3.10).
 fn sink_pdo_row(index: usize, raw: u32) -> [u8; 24] {
     use usbpd::protocol_layer::message::data::sink_capabilities::{
         SinkPowerDataObject, parse_raw_pdo,

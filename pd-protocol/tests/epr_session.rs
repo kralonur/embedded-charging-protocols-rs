@@ -77,6 +77,7 @@ struct Source {
     id: u16,
     resets: usize,
     fail_entry: Option<u8>,
+    unsupported_entry: bool,
     suppress_keep_ack: bool,
     hard_reset: bool,
     sink_block: Vec<u8>,
@@ -130,7 +131,10 @@ impl Driver for Port<'_> {
                 source.send(6, &[]);
             }
             0x108a if bytes[5] == 1 => {
-                if let Some(reason) = source.fail_entry {
+                if source.unsupported_entry {
+                    // Not_Supported instead of Enter ACK (section 9.2.27.2.1).
+                    source.send(16, &[]);
+                } else if let Some(reason) = source.fail_entry {
                     source.send(
                         0x100a,
                         &(0x0400_0000 | u32::from(reason) << 16).to_le_bytes(),
@@ -187,7 +191,7 @@ impl Driver for Port<'_> {
 }
 #[test]
 fn upper_pps_voltages_stay_in_spr_even_on_epr_capable_sources() {
-    // PD 3.2 Tables 4.2 and 6.13: 20 V Prog advertises 5–21 V, here at 3 A.
+    // PD R3.3 V1.0 Tables 4.2 and 6.13: 20 V Prog advertises 5–21 V, here at 3 A.
     const PPS: u32 = 0xc000_0000 | 210 << 17 | 50 << 8 | 60;
     for first in [fixed(5_000), spr()[0]] {
         NOW.set(0);
@@ -312,34 +316,50 @@ fn confirmed_epr_profiles_enter_keep_alive_and_exit_through_an_spr_contract() {
 fn failed_entry_reports_reason_and_preserves_the_spr_contract() {
     NOW.set(0);
     let selection = pd::Selection::<Limits>::new();
-    let source = Rc::new(RefCell::new(Source {
-        fail_entry: Some(1),
-        ..Source::default()
-    }));
-    source.borrow_mut().spr();
-    let mut port = Port {
-        source: source.clone(),
-        selection: &selection,
-    };
-    let trace = RefCell::new(pd::MaintainedTrace::default());
-    let mut trial = pd::Trial::<Limits>::maintained();
-    let mut engine =
-        std::pin::pin!(trial.run_selectable::<_, Timer>(&mut port, &trace, &selection));
-    let mut cx = Context::from_waker(Waker::noop());
-    assert!(engine.as_mut().poll(&mut cx).is_pending());
-    assert!(selection.request_epr_offer());
-    assert!(engine.as_mut().poll(&mut cx).is_pending());
-    let target = (0..selection.option_count())
-        .filter_map(|i| selection.option(i))
-        .find(|target| target.mv == 28_000)
-        .unwrap();
-    assert!(selection.preview(target));
-    assert!(selection.confirm());
-    assert!(engine.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(selection.epr_state(), EprState::Failed(1));
-    assert_eq!(selection.established_target().unwrap().mv, 5_000);
-    assert_eq!(trace.borrow().soft_resets_sent, 1);
-    assert_eq!(source.borrow().resets, 0);
+    for unsupported_entry in [false, true] {
+        let source = Rc::new(RefCell::new(Source {
+            unsupported_entry,
+            fail_entry: Some(1),
+            ..Source::default()
+        }));
+        source.borrow_mut().spr();
+        let mut port = Port {
+            source: source.clone(),
+            selection: &selection,
+        };
+        let trace = RefCell::new(pd::MaintainedTrace::default());
+        let mut trial = pd::Trial::<Limits>::maintained();
+        let mut engine =
+            std::pin::pin!(trial.run_selectable::<_, Timer>(&mut port, &trace, &selection));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(engine.as_mut().poll(&mut cx).is_pending());
+        assert!(selection.request_epr_offer());
+        assert!(engine.as_mut().poll(&mut cx).is_pending());
+        let target = (0..selection.option_count())
+            .filter_map(|i| selection.option(i))
+            .find(|target| target.mv == 28_000)
+            .unwrap();
+        assert!(selection.preview(target));
+        assert!(selection.confirm());
+        assert!(engine.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(selection.established_target().unwrap().mv, 5_000);
+        assert_eq!(source.borrow().resets, 0);
+        if unsupported_entry {
+            assert_eq!(selection.epr_state(), EprState::NotSupported);
+            assert_eq!(trace.borrow().soft_resets_sent, 0);
+            assert!(!selection.epr_enter_armed());
+            // tAMSRepeat starts at the negative response, not at the request.
+            selection.set_now_ms(99);
+            assert!(!selection.confirm());
+            selection.set_now_ms(100);
+            assert!(selection.confirm());
+            assert!(engine.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(selection.epr_state(), EprState::NotSupported);
+        } else {
+            assert_eq!(selection.epr_state(), EprState::Failed(1));
+            assert_eq!(trace.borrow().soft_resets_sent, 1);
+        }
+    }
 }
 
 #[test]

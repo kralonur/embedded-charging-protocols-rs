@@ -193,7 +193,7 @@ pub fn decode_wire(
 
 /// Explicitly selected extended reception: `cable` keeps the cable bounds
 /// above; `partner` admits individual SOP Chunks for policy classification
-/// (Table 6.48), never Chunk assembly or a payload beyond one Chunk.
+/// (Table 6.57), never Chunk assembly or a payload beyond one Chunk.
 pub fn decode_wire_with(
     sop: Sop,
     bytes: &[u8],
@@ -269,7 +269,7 @@ fn wire_info(sop: Sop, bytes: &[u8], extended_rx: ExtendedRx) -> Result<(u16, us
     if header & HEADER_EXTENDED != 0 && !allowed {
         return Err(Error::UnsupportedExtended);
     }
-    // PD R3.2 v1.2 §6.1.3: received GoodCRC revision carries no meaning.
+    // PD R3.3 V1.0 §6.1.3: received GoodCRC revision carries no meaning.
     if header & HEADER_REVISION_MASK == HEADER_REVISION_MASK
         && header & HEADER_KIND_COUNT_MASK != ControlMessageType::GoodCRC as u16
     {
@@ -282,7 +282,7 @@ fn wire_info(sop: Sop, bytes: &[u8], extended_rx: ExtendedRx) -> Result<(u16, us
         }
         let extended = u16::from_le_bytes([bytes[2], bytes[3]]);
         if sop == Sop::Partner && extended & EXTENDED_CHUNKED != 0 {
-            // Table 6.48: a Chunk (or Chunk request) occupies its padded Data
+            // Table 6.57: a Chunk (or Chunk request) occupies its padded Data
             // Objects. Data Size is the whole Data Block, at most MaxExtendedMsgLen.
             if count == 0 || extended & EXTENDED_SIZE_MASK > MAX_EXTENDED_BYTES {
                 return Err(Error::InvalidExtended);
@@ -298,7 +298,7 @@ fn wire_info(sop: Sop, bytes: &[u8], extended_rx: ExtendedRx) -> Result<(u16, us
             }
             count * OBJECT_BYTES
         } else {
-            // v1.2 Table 6.3: NDO is reserved for unchunked messages.
+            // Table 6.3: NDO is reserved for unchunked messages.
             EXTENDED_HEADER_BYTES + (extended & EXTENDED_SIZE_MASK) as usize
         }
     } else {
@@ -319,7 +319,7 @@ impl Frame<'_> {
     }
 }
 
-/// v1.2 Table 6.2: received revision code 0 is interpreted as PD2.
+/// Table 6.2: received revision code 0 is interpreted as PD2.
 /// GoodCRC ignores revision entirely and must not use this helper.
 pub fn revision(header: u16) -> Result<u8, Error> {
     match (header & HEADER_REVISION_MASK) >> HEADER_REVISION_SHIFT {
@@ -329,7 +329,7 @@ pub fn revision(header: u16) -> Result<u8, Error> {
     }
 }
 
-/// USB PD R3.2 V1.2 §5.3.1.1.4: polynomial 04C11DB7, init FFFFFFFF, LSB-first,
+/// USB PD R3.3 V1.0 §5.3.1.1.4: polynomial 04C11DB7, init FFFFFFFF, LSB-first,
 /// complemented. Over the header and data bytes; sent little-endian.
 pub fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = u32::MAX;

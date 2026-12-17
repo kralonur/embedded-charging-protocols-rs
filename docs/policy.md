@@ -22,11 +22,11 @@ and cable discovery, retains bounded raw objects and distinct terminal outcomes,
 and is revoked by reset or session cancellation. Physical voltage checks and
 exclusive receive/transmit authorization remain the transport caller's duty.
 Identity uses VDMResponseTimer at the 50 ms maximum of tVDMSenderResponse (USB
-PD R3.2 V1.2 Table 7.9), for partners that answer VDMs from software; other
+PD R3.3 V1.0 Table 7.10), for partners that answer VDMs from software; other
 queries use SenderResponseTimer.
 Another well-formed Message during that window is a Protocol Error (Soft_Reset,
 Table 7.1); a malformed identity response fails closed. Optional
-Product Type VDOs are decoded only for known SOP UFP v1.2/v1.3 / DFP v1.2 layouts
+Product Type VDOs are decoded for SOP UFP and DFP v1.0–1.3 (Tables 6.40–6.44)
 at the received positions defined by the ID Header; unknown layouts stay raw,
 and absent VDOs are never synthesized. Calculated Sink PDO power and flags are
 informational only. A Discover Identity timeout follows successful request
@@ -34,9 +34,22 @@ acknowledgement, not proof that identity is unsupported; no automatic retry or
 role change is used to work around it. A response after the timeout is Ignored
 like any Structured VDM response in Ready.
 
+USB PD R3.3 V1.0 (sections 6.4.5.6–9 and 7.14, Table 7.9) allows combined
+Alert events. The sink reopens affected requests, including previously
+unsupported answers. It aims to start them within tUpdateResponseTime (1 s,
+Table 7.10), subject to wire permission, PPS deadlines and the 100 ms minimum
+before repeating a refused AMS. Discovery only refreshes an existing port scan
+at fixed 5 V. Get_Source_Cap in SPR re-evaluates the existing target; an Alert
+never authorizes a different voltage, role or mode.
+
+The Revision response identifies R3.3 V1.0; the header still negotiates PD2
+or PD3.x (section 6.1.3). SPR AVS requests remain available but the deprecated
+Sink APDO is not advertised (section 6.4.1.3.10). A pre-ACK Not_Supported
+during EPR entry leaves the SPR contract intact (section 9.2.27.2.1).
+
 Because this sink initiates Discover Identity, it supports Structured VDMs: in
 PD3 Ready a received Structured VDM request is answered NAK at the received
-version, or SVDM 2.1 when that is higher (USB PD R3.2 V1.2 sections 8.5.1 and
+version capped at SVDM 2.1 (USB PD R3.3 V1.0 sections 8.5.1 and
 8.6, Table 7.2). Attention requests and responses are Ignored; Unstructured VDMs
 are answered Not_Supported. A received Discover Identity also sets the common
 version used by the next request, until Detach or Hard Reset.

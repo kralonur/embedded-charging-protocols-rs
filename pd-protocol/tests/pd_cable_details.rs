@@ -95,6 +95,32 @@ fn active_vdo2_and_unknown_words_are_lossless() {
 }
 
 #[test]
+fn legacy_active_details_do_not_relabel_reserved_bits() {
+    use pd_protocol::pd_cable::second_controller;
+    let mut r = report(true);
+    r.objects[0] = 0xff00_8041;
+    r.objects[4] |= 8;
+    assert_eq!(second_controller(&r), Some(true));
+    let names = |r: &CableReport| {
+        (0..field_count(r))
+            .map(|i| field(r, i).unwrap().name)
+            .collect::<Vec<_>>()
+    };
+    let fields = names(&r);
+    assert!(fields.contains(&"VOLTAGE CODE"));
+    assert!(!fields.contains(&"VDO VERSION"));
+    assert!(!fields.contains(&"EPR BIT"));
+    r.objects[0] = 0xff00_a041;
+    r.objects[4] &= !(1 << 21); // Active v1.2
+    let fields = names(&r);
+    assert!(fields.contains(&"SIGNALING CODE"));
+    assert!(!fields.contains(&"EPR BIT"));
+    assert!(!fields.contains(&"CURRENT CODE"));
+    assert!(!fields.contains(&"RETIMER"));
+    assert!(!fields.contains(&"ASYMMETRIC USB4"));
+}
+
+#[test]
 fn pd2_directionality_is_not_labelled_voltage_or_epr() {
     let mut r = report(false);
     r.revision = 1;

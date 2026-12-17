@@ -400,7 +400,7 @@ fn unadvertised_mode_transport_error_and_cancellation_never_retry() {
 }
 
 /// The SOP' Soft_Reset outcome decides whether identity is asked at all, and
-/// at which revision and MessageID (sections 6.1.3.2, 7.32.3).
+/// at which revision and MessageID (sections 6.1.3.2, 7.32.1).
 #[test]
 fn cable_sync_reports_why_and_asks_identity_only_after_accept() {
     let run = |rx: Vec<Option<Raw>>, no_goodcrc: &[usize]| {
@@ -605,7 +605,7 @@ impl Limits for Independent {
 #[test]
 fn advertised_facts_come_only_from_the_caller_limits() {
     // RDO bits 25/24 (Tables 6.19, 6.21), Sink PDO bits 28/27/26 (Table 6.9) and
-    // SKEDB Sink Modes bits 1..4 (Table 6.61) are caller facts, never library defaults.
+    // SKEDB Sink Modes bits 1..4 (Table 6.70) are caller facts, never library defaults.
     let request::PowerSource::FixedVariableSupply(rdo) =
         pd_spr::request_target::<Independent>(&caps()).unwrap()
     else {
@@ -660,7 +660,7 @@ fn advertised_facts_come_only_from_the_caller_limits() {
         "no Higher Capability; Unconstrained; USB Communications"
     );
     let extended = pd_spr::sink_capabilities_extended::<Independent>().unwrap();
-    // Table 6.61 little-endian encoding of synthetic VID, PID, XID,
+    // Table 6.70 little-endian encoding of synthetic VID, PID, XID,
     // version fields; independent of the library serializer.
     const CALLER_IDENTITY_WIRE: [u8; 10] = [0x34, 0x12, 0x78, 0x56, 0xef, 0xcd, 0xab, 0x90, 2, 3];
     // Prevent the anonymous port identity from leaking into another caller's SKEDB.
@@ -999,7 +999,7 @@ fn pps_apdo_reserved_bits_are_ignored_but_rdo_reserved_bits_are_not() {
 }
 
 #[test]
-fn sink_capabilities_extended_derives_table_6_61_from_limits_only() {
+fn sink_capabilities_extended_derives_table_6_70_from_limits_only() {
     let block = pd_spr::sink_capabilities_extended::<Portable>().unwrap();
     let mut expected = [0u8; 24];
     expected[0..2].copy_from_slice(&[0xff, 0xff]); // no USB-IF VID (section 6.1.5)
@@ -1207,7 +1207,7 @@ fn bist_request_follows_table_6_23_at_vsafe5v_only() {
     assert_eq!(bist_request(bist(7), 0x8000_0000, 1), TestData);
     assert_eq!(bist_request(bist(1), 0x8fff_ffff, 1), TestData); // B27..0 Reserved, ignored
     assert_eq!(bist_request(bist(1), 0x5000_0000, 1), CarrierMode);
-    // Section 9.2.26.4: only at vSafe5V (the contract on object 1).
+    // Section 9.2.28: only at vSafe5V (the contract on object 1).
     for object in [0, 2, 7] {
         assert_eq!(
             bist_request(bist(7), 0x8000_0000, object),
@@ -1254,7 +1254,7 @@ fn ready_response_follows_tables_7_1_7_2_and_6_48() {
     assert_eq!(respond(1, control(24), &[]), Unsupported);
     assert_eq!(respond(2, control(22), &[]), SinkCapExtended);
     assert_eq!(respond(1, control(22), &[]), Unsupported); // reserved in PD2 -> Reject
-    // Sections 7.12.1/7.13 (PD2 V1.3 6.3.9/6.3.11): DR_Swap and VCONN_Swap get
+    // Sections 7.12.1/7.13: DR_Swap and VCONN_Swap get
     // Reject, not Not_Supported.
     for kind in [9, 11] {
         assert_eq!(respond(1, control(kind), &[]), Reject, "{kind}");
@@ -1271,7 +1271,7 @@ fn ready_response_follows_tables_7_1_7_2_and_6_48() {
     assert_eq!(respond(2, data(6), &[]), Alert);
     assert_eq!(respond(1, data(6), &[]), Unsupported); // reserved in PD2 -> Reject
     assert_eq!(respond(2, data(15), &[]), Unsupported); // sections 8.4/8.5
-    // Table 6.73: Structured requests NAK at the received version; Attention and
+    // Table 7.2: Structured requests NAK; Attention and
     // responses are Ignored; Unstructured VDMs stay Not_Supported.
     for (vdm, expected) in [
         (0xff00_8001u32, SvdmNak(0xff00_8081)),
@@ -1286,7 +1286,7 @@ fn ready_response_follows_tables_7_1_7_2_and_6_48() {
             "{vdm:08x}"
         );
     }
-    assert_eq!(respond(1, data(15), &[]), Ignore); // PD2 V1.3 section 6.4.4
+    assert_eq!(respond(1, data(15), &[]), Ignore); // Legacy PD2 response (§6.1.3).
     for kind in [2, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 31] {
         assert_eq!(respond(2, data(kind), &[]), Unsupported, "{kind}");
     }
@@ -1481,12 +1481,11 @@ fn spr_avs_requests_follow_tables_6_15_and_6_22() {
         "SPR AVS off"
     );
 
-    // Sink_Capabilities: an SPR AVS APDO to 20 V at 5 A (Table 6.15) just
-    // before the PPS APDO (sections 6.4.1.1, 6.4.1.2), and SKEDB Sink Modes
-    // bit 5 (Table 6.61).
-    let (objects, count) = pd_spr::sink_capabilities::<Avs>(true).unwrap();
-    assert_eq!(objects[count - 2], 0xe000_0000 | 500 << 10 | 500);
-    assert_eq!(objects[count - 1] >> 28, 0b1100);
+    // Section 6.4.1.3.10: no SPR AVS Sink APDO, but SKEDB Sink Modes bit 5 stays set.
+    let (sink, count) = pd_spr::sink_capabilities::<Avs>(true).unwrap();
+    assert_eq!(count, 3);
+    assert_eq!(sink[1] >> 30, 0);
+    assert_eq!(sink[2] >> 28, 0b1100);
     assert_eq!(
         pd_spr::sink_capabilities_extended::<Avs>().unwrap()[17],
         0b10_0011
@@ -1496,11 +1495,23 @@ fn spr_avs_requests_follow_tables_6_15_and_6_22() {
         0b0011
     );
 
-    // Browsing: 100 mV steps from 9 V, the current follows the range, then the next option.
-    let mut wire = wire;
-    wire.truncate(wire.len() - 4);
+    // The Source can defer both APDOs until after the first fixed contract.
+    let mut initial = objects(0x2181, &[fixed(5000), fixed(15000)]);
+    initial.truncate(initial.len() - 4);
+    let pps = 0xc000_0000 | (110 << 17) | (50 << 8) | 60;
+    let mut updated = objects(0x4981, &[fixed(5000), fixed(15000), avs, pps]);
+    updated.truncate(updated.len() - 4);
     let mut driver = DriverModel {
-        rx: [wire, vec![0x83, 3], vec![0x86, 5]].into(),
+        rx: [
+            initial,
+            vec![0x83, 3],
+            vec![0x86, 5],
+            vec![0x96, 7], // Get_Sink_Cap_Extended
+            updated,
+            vec![0x83, 11],
+            vec![0x86, 13],
+        ]
+        .into(),
         tx: vec![],
     };
     let selection = pd_spr::Selection::<Avs>::new();
@@ -1508,6 +1519,7 @@ fn spr_avs_requests_follow_tables_6_15_and_6_22() {
     let mut trial = pd_spr::Trial::<Avs>::maintained();
     let mut future = Box::pin(trial.run_selectable::<_, Never>(&mut driver, &trace, &selection));
     assert!(poll(future.as_mut()).is_pending());
+    assert_eq!(trace.borrow().sink_caps_extended_sent, 1);
     assert!(
         selection.option(2)
             == Some(Target {
@@ -1550,11 +1562,7 @@ fn spr_avs_requests_follow_tables_6_15_and_6_22() {
         ..target
     }));
     selection.advance(100, 50);
-    assert_eq!(
-        selection.candidate_supply(),
-        pd_spr::Supply::Fixed,
-        "wraps to the first option"
-    );
+    assert_eq!(selection.candidate_supply(), pd_spr::Supply::Pps(4));
     assert_eq!(selection.avs_target(3, 16_000).map(|t| t.ma), Some(2_250));
     assert!(selection.avs_target(3, 9_050).is_none());
     assert!(selection.avs_target(2, 15_000).is_none(), "a fixed object");

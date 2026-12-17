@@ -22,7 +22,7 @@ fn svdm_version(vdm: u32) -> u32 {
 }
 
 /// The NAK reply to a received Structured VDM request (Table 7.2), with its SVID
-/// (section 8.6), at the received version or SVDM 2.1 when that is higher
+/// (section 8.6), at the received version capped at SVDM 2.1
 /// (section 8.5.1); reserved bit 5 is sent as zero. `None` for responses and
 /// Attention (command 6), which get no reply (Table 8.1).
 pub fn svdm_nak(vdm: u32) -> Option<u32> {
@@ -86,36 +86,96 @@ impl Identity {
     pub fn product(&self) -> u32 {
         self.0.raw[3]
     }
-    /// PD3 SOP UFP v1.2 or v1.3 (Table 6.40); not a cable or legacy AMA layout.
-    /// Table 6.40 still lists 010b as the deprecated v1.2, which differs only in
-    /// bits 23..22 (Connector Type, Ignored by the receiver).
+    /// SOP UFP v1.1–1.3 (Table 6.40), or the first of two v1.0 VDOs
+    /// (Tables 6.41–6.42). Reserved v1.0 bits must not imply VCONN needs.
     pub fn ufp_vdo(&self) -> Option<UFPTypeVDO> {
         if self.objects()[0] & (3 << 13) == 0 || !matches!((self.id_header() >> 27) & 7, 1 | 2) {
             return None;
         }
-        let vdo = UFPTypeVDO(*self.objects().get(4)?);
-        matches!(vdo.version(), 2 | 3).then_some(vdo)
+        let mut raw = *self.objects().get(4)?;
+        // Table 6.40: invalid USB2 capability 11b is received as 00b.
+        if (raw >> 24) & 3 == 3 {
+            raw &= !(3 << 24);
+        }
+        match raw >> 29 {
+            // Table 6.41 defines only bits 27..24 and 5..0 below the version.
+            0 if self.objects().len() >= 6 => Some(UFPTypeVDO(raw & 0x0f00_003f)),
+            1..=3 => Some(UFPTypeVDO(raw)),
+            _ => None,
+        }
     }
-    /// PD3 SOP DFP v1.2 only (Table 6.41). DRD replies place it after UFP + pad
-    /// (Figure 6.5), even when the UFP VDO version is not understood here.
-    pub fn dfp_vdo(&self) -> Option<Dfp> {
-        if self.objects()[0] & (3 << 13) == 0 || !matches!((self.id_header() >> 23) & 7, 1..=3) {
+    /// USB3 lane count (Table 6.40 bit 11); absent for UFP v1.0 or no USB3.
+    pub fn ufp_usb_lanes(&self) -> Option<u8> {
+        let vdo = self.ufp_vdo()?;
+        (vdo.version() != 0 && vdo.device_capability() & 4 != 0)
+            .then_some(1 + ((vdo.0 >> 11) & 1) as u8)
+    }
+    /// Power requirements in the second UFP v1.0 VDO (Table 6.42).
+    pub fn ufp_power(&self) -> Option<UfpPower> {
+        if self.ufp_vdo()?.version() != 0 {
+            return None;
+        }
+        let raw = self.objects()[5];
+        Some(UfpPower {
+            usb4_min_w: ((raw >> 23) & 0x7f) as u8,
+            usb4_max_w: ((raw >> 16) & 0x7f) as u8,
+            usb3_min_w: ((raw >> 7) & 0x7f) as u8,
+            usb3_max_w: (raw & 0x7f) as u8,
+        })
+    }
+    // DRD replies put DFP after UFP + pad (Figure 6.5); UFP v1.0 used the
+    // pad position for its second VDO (Table 6.42).
+    fn dfp_raw(&self) -> Option<u32> {
+        if self.objects()[0] & (3 << 13) == 0 || !matches!((self.id_header() >> 23) & 7, 1..=4) {
             return None;
         }
         let index = match (self.id_header() >> 27) & 7 {
             0 => 4,
-            1 | 2 if self.objects().get(5) == Some(&0) => 6,
+            1 | 2 if self.objects().get(5) == Some(&0) || *self.objects().get(4)? >> 29 == 0 => 6,
             _ => return None,
         };
         let raw = *self.objects().get(index)?;
-        (raw >> 29 == 2).then_some(Dfp {
+        (raw >> 29 <= 3).then_some(raw)
+    }
+    /// Common DFP fields across v1.0–1.3 (Tables 6.43–6.44).
+    pub fn dfp_vdo(&self) -> Option<Dfp> {
+        let raw = self.dfp_raw()?;
+        Some(Dfp {
             usb_capabilities: ((raw >> 24) & 7) as u8,
             port_number: (raw & 0x1f) as u8,
         })
     }
+    // Bits 21..5 are reserved before v1.3 (Table 6.44).
+    fn dfp_v13(&self) -> Option<u32> {
+        self.dfp_raw().filter(|raw| raw >> 29 == 3)
+    }
+    /// Table 6.43 speed code: 0 USB2, 1–4 Gen1–Gen4. Higher codes are
+    /// compatible with Gen4. Ignored when no USB capability is advertised.
+    pub fn dfp_usb_highest_speed(&self) -> Option<u8> {
+        let raw = self.dfp_v13()?;
+        ((raw >> 24) & 7 != 0).then_some((((raw >> 5) & 7) as u8).min(4))
+    }
+    /// USB3 lane count (Table 6.43 bit 11); absent without USB3 capability.
+    pub fn dfp_usb_lanes(&self) -> Option<u8> {
+        let raw = self.dfp_v13()?;
+        (raw & (1 << 25) != 0).then_some(1 + ((raw >> 11) & 1) as u8)
+    }
+    /// Table 6.43 bits 10..8: no reconfiguration, non-TBT3, TBT3.
+    pub fn dfp_alternate_modes(&self) -> Option<u8> {
+        Some(((self.dfp_v13()? >> 8) & 7) as u8)
+    }
 }
 
-/// Received DFP v1.2 claims, not a measurement of USB operation (Table 6.41).
+/// Legacy UFP minimum and full-function power in watts (Table 6.42).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UfpPower {
+    pub usb4_min_w: u8,
+    pub usb4_max_w: u8,
+    pub usb3_min_w: u8,
+    pub usb3_max_w: u8,
+}
+
+/// Received DFP claims, not a measurement of USB operation (Tables 6.43–6.44).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Dfp {
     /// Bits 0, 1, 2: USB 2.0, USB 3.2 and USB4 host capability respectively.
@@ -131,7 +191,7 @@ pub(crate) enum IdentityReply {
 }
 
 /// A Discover Identity response, not a request, another SVID or command, or an
-/// Unstructured VDM (Table 6.33).
+/// Unstructured VDM (Table 6.32).
 pub(crate) fn is_identity_response(vdm: u32) -> bool {
     vdm >> 16 == 0xff00 && vdm & 0x8000 != 0 && vdm & 0x1f == 1 && (vdm >> 6) & 3 != 0
 }
@@ -196,6 +256,61 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn dfp_v13_only_interprets_speed_and_lanes_for_supported_usb() {
+        // AMC, no USB, nonzero ignored fields; then add USB3 and USB4.
+        let mut raw = [0xff00_a841, 4 << 23, 0, 0, 0x6000_0d85];
+        let id = Identity::decode(&bytes(&raw)).unwrap();
+        assert_eq!(id.dfp_alternate_modes(), Some(5));
+        assert_eq!(id.dfp_usb_lanes(), None);
+        assert_eq!(id.dfp_usb_highest_speed(), None);
+        raw[4] |= 6 << 24;
+        let id = Identity::decode(&bytes(&raw)).unwrap();
+        assert_eq!(id.dfp_usb_lanes(), Some(2));
+        assert_eq!(id.dfp_usb_highest_speed(), Some(4));
+        assert_eq!(id.dfp_vdo().unwrap().port_number, 5);
+        for version in 0..=2 {
+            raw[4] = (version << 29) | 0x0600_0d85;
+            let id = Identity::decode(&bytes(&raw)).unwrap();
+            assert_eq!(id.dfp_vdo().unwrap().usb_capabilities, 6);
+            assert_eq!(id.dfp_usb_lanes(), None);
+            assert_eq!(id.dfp_usb_highest_speed(), None);
+            assert_eq!(id.dfp_alternate_modes(), None);
+        }
+    }
+
+    #[test]
+    fn legacy_ufp_power_is_not_a_pad_or_a_vconn_claim() {
+        let mut raw = [
+            0xff00_a041,
+            0x5100_0000,
+            0,
+            0,
+            0x0d00_0f83,
+            0x0104_0083,
+            0x0700_0005,
+        ];
+        let id = Identity::decode(&bytes(&raw)).unwrap();
+        assert!(!id.ufp_vdo().unwrap().vconn_required());
+        assert_eq!(id.ufp_usb_lanes(), None);
+        assert_eq!(
+            id.ufp_power(),
+            Some(UfpPower {
+                usb4_min_w: 2,
+                usb4_max_w: 4,
+                usb3_min_w: 1,
+                usb3_max_w: 3
+            })
+        );
+        assert_eq!(id.dfp_vdo().unwrap().port_number, 5);
+        raw[4] |= (1 << 29) | (3 << 24);
+        let id = Identity::decode(&bytes(&raw)).unwrap();
+        assert_eq!(id.ufp_vdo().unwrap().device_capability(), 0b1100);
+        assert_eq!(id.ufp_usb_lanes(), Some(2));
+        assert_eq!(id.ufp_power(), None);
+        assert_eq!(id.dfp_vdo(), None);
     }
 
     #[test]

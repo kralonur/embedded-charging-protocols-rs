@@ -42,7 +42,7 @@ fn packet(kind: u16, id: u16, objects: &[u32]) -> Vec<u8> {
     }
     bytes
 }
-/// Chunk `chunk` of EPR_Source_Capabilities carrying `block` (Table 6.48).
+/// Chunk `chunk` of EPR_Source_Capabilities carrying `block` (Table 6.57).
 fn epr_chunk(id: u16, chunk: u16, block: &[u8]) -> Vec<u8> {
     let start = usize::from(chunk) * 26;
     let carried = &block[start..block.len().min(start + 26)];
@@ -56,12 +56,12 @@ fn epr_chunk(id: u16, chunk: u16, block: &[u8]) -> Vec<u8> {
     bytes.extend(body);
     bytes
 }
-/// Fixed Supply PDO (Table 6.9); bit 23 is EPR Mode Capable.
+/// Fixed Supply PDO (Table 6.8); bit 23 is EPR Mode Capable.
 fn fixed(mv: u32, ma: u32) -> u32 {
     ((mv / 50) << 10) | (ma / 10)
 }
 const EPR_CAPABLE: u32 = 1 << 23;
-/// SPR PPS 3.3-21 V 5 A (Table 6.13) and EPR AVS 15-28 V 140 W (Table 6.15).
+/// Legacy SPR PPS 3.3-21 V 5 A (Table 6.13) and EPR AVS 15-28 V 140 W (Table 6.16).
 const PPS: u32 = 0xc000_0000 | (210 << 17) | (33 << 8) | 100;
 const AVS: u32 = 0xd000_0000 | (280 << 17) | (150 << 8) | 140;
 
