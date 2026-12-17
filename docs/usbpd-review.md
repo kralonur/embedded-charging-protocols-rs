@@ -3,13 +3,13 @@
 ## Selected revision
 
 - Repository: <https://github.com/kralonur/usbpd>
-- Branch at selection: `feat/pd-3-3`
-- Full revision: `3cc44517fde9d567712335ea1db45d7ab182f48a`
+- Branch at selection: `main`
+- Full revision: `599547121e8ca0eee1ba776de86ede92dcee4a4f`
 - Previous pin: `714d82a71269d744ab0dba531b58970cb118a7fb`
 - Partner-discovery review baseline: `99bf0229450fa807e225c9b2f6b85f655c2842f4`
 - EPR review baseline: `9c1325e1ecf6be5f5f53be656ae3658dd7131101`
 - Fork baseline examined: `72008c424eeebd0ea271eb5794ff000b3832a134`
-- Packages: `usbpd` 3.1.0 and `usbpd-traits` 2.1.0.
+- Packages: `usbpd` 4.0.0 and `usbpd-traits` 3.0.0.
 - Toolchain: current stable Rust.
 
 The wrapper enables `epr` without the default `sink-role-swap` feature. It
