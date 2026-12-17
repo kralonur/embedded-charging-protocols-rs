@@ -9,7 +9,7 @@ In a maintained session, the guard admits one Hard Reset after:
 - failure of a Soft_Reset exchange (no Accept or no GoodCRC);
 - a further protocol error while recovering from Soft_Reset.
 
-These correspond to USB PD R3.2 V1.2 sections 7.1.1, 7.7, 9.2.4.5,
+These correspond to USB PD R3.3 V1.0 sections 7.1.1, 7.7, 9.2.4.5,
 9.2.4.6 and 9.2.5.2. A validated startup reset exchange can also arm mandatory
 signaling before the first Request. The optional SinkWaitCapTimer reset is blocked.
 One-shot sessions block initiated resets entirely.

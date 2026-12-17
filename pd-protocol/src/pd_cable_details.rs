@@ -1,6 +1,6 @@
 //! Lossless identity inspection. Numeric values are field encodings, not
 //! measured properties; unknown layouts are exposed only as raw objects.
-//! Modern layouts: USB PD R3.2 V1.2 (2026-08-19), Tables 6.34, 6.42–6.44.
+//! USB PD R3.3 V1.0 (2026-10-16), Tables 6.34, 6.45–6.52.
 use crate::pd_cable::{CableReport, Layout, Response};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,7 +37,8 @@ pub fn field(report: &CableReport, index: usize) -> Option<Field> {
     }
     let index = index - report.count as usize;
     // (caption, object, least significant bit, width).
-    let common = [
+    type Descriptor = (&'static str, u8, u8, u8);
+    const COMMON: &[Descriptor] = &[
         ("PD REV CODE", 0, 0, 0),
         ("CURRENT ASSUMED", 0, 1, 0),
         ("LAYOUT CODE", 0, 2, 0),
@@ -55,34 +56,35 @@ pub fn field(report: &CableReport, index: usize) -> Option<Field> {
         ("HW VERSION", 4, 28, 4),
         ("FW VERSION", 4, 24, 4),
     ];
-    let modern = [
-        ("VDO VERSION", 4, 21, 3),
-        ("PLUG CODE", 4, 18, 2),
-        ("EPR BIT", 4, 17, 1),
+    const VERSION: &[Descriptor] = &[("VDO VERSION", 4, 21, 3), ("PLUG CODE", 4, 18, 2)];
+    const EPR: &[Descriptor] = &[("EPR BIT", 4, 17, 1)];
+    const ELECTRICAL: &[Descriptor] = &[
         ("LATENCY CODE", 4, 13, 4),
         ("TERMINATION", 4, 11, 2),
         ("VOLTAGE CODE", 4, 9, 2),
-        ("CURRENT CODE", 4, 5, 2),
-        ("SPEED CODE", 4, 0, 3),
     ];
-    let active1 = [
-        ("SBU UNSUPPORTED", 4, 8, 1),
-        ("SBU ACTIVE", 4, 7, 1),
-        ("VBUS THROUGH", 4, 4, 1),
-        ("SOP2 PRESENT", 4, 3, 1),
-    ];
-    let active2 = [
+    const CURRENT: &[Descriptor] = &[("CURRENT CODE", 4, 5, 2)];
+    const SPEED: &[Descriptor] = &[("SPEED CODE", 4, 0, 3)];
+    const SBU: &[Descriptor] = &[("SBU UNSUPPORTED", 4, 8, 1), ("SBU ACTIVE", 4, 7, 1)];
+    const ACTIVE: &[Descriptor] = &[("VBUS THROUGH", 4, 4, 1), ("SOP2 PRESENT", 4, 3, 1)];
+    const OPERATING: &[Descriptor] = &[
         ("MAX TEMP C", 5, 24, 8),
         ("SHUTDOWN TEMP C", 5, 16, 8),
         ("U3 CLD POWER CODE", 5, 12, 3),
         ("U3 VIA U3S", 5, 11, 1),
+    ];
+    const TECHNOLOGY: &[Descriptor] = &[
         ("OPTICAL", 5, 10, 1),
         ("RETIMER", 5, 9, 1),
         ("USB4 UNSUPPORTED", 5, 8, 1),
+    ];
+    const USB: &[Descriptor] = &[
         ("USB2 HUB HOPS", 5, 6, 2),
         ("USB2 UNSUPPORTED", 5, 5, 1),
         ("USB3 UNSUPPORTED", 5, 4, 1),
         ("TWO LANES", 5, 3, 1),
+    ];
+    const SIGNALING_V13: &[Descriptor] = &[
         ("OPTICALLY ISOLATED", 5, 2, 1),
         ("ASYMMETRIC USB4", 5, 1, 1),
         ("GEN2 OR HIGHER", 5, 0, 1),
@@ -111,34 +113,47 @@ pub fn field(report: &CableReport, index: usize) -> Option<Field> {
         (if passive { "B3 RAW" } else { "SOP2 PRESENT" }, 4, 3, 1),
         ("SPEED CODE", 4, 0, 3),
     ];
-    let modern_layout = matches!(identity.layout, Layout::PassiveV10 | Layout::ActiveV13);
-    let descriptor = if index < common.len() {
-        common.get(index)
-    } else {
-        let index = index - common.len();
-        if identity.layout == Layout::Pd2 {
-            legacy.get(index)
-        } else if !modern_layout {
-            return None;
-        } else if index < modern.len() {
-            modern.get(index)
-        } else {
-            let index = index - modern.len();
-            if identity.layout != Layout::ActiveV13 {
-                return None;
-            }
-            if index < active1.len() {
-                active1.get(index)
-            } else {
-                // VDO2 is present only in the modern active layout, not PD2.
-                if report.count < 6 {
-                    return None;
-                }
-                active2.get(index - active1.len())
-            }
-        }
-    }?;
-    let &(name, object, shift, width) = descriptor;
+    // SVDM 1.0 has a voltage field instead of a version (Tables 6.46, 6.49).
+    const SVDM10: &[Descriptor] = &[
+        ("VOLTAGE CODE", 4, 21, 3),
+        ("PLUG CODE", 4, 18, 2),
+        ("PLUG RECEPTACLE", 4, 17, 1),
+        ("LATENCY CODE", 4, 13, 4),
+        ("TERMINATION", 4, 11, 2),
+        ("CURRENT CODE", 4, 5, 2),
+        ("SPEED CODE", 4, 0, 3),
+    ];
+    // SVDM 2.0 active v1.0–1.2 reserve bit 17. Table 6.51 omits 6..5;
+    // Table 6.52 uses a two-bit SuperSpeed field, not the USB4 flags.
+    const SIGNALING: &[Descriptor] = &[("SIGNALING CODE", 5, 0, 2)];
+    let groups: &[&[Descriptor]] = match identity.layout {
+        Layout::Unknown => &[],
+        Layout::Pd2 => &[&legacy],
+        Layout::Svdm10 if passive => &[SVDM10],
+        Layout::Svdm10 => &[SVDM10, ACTIVE],
+        Layout::PassiveV10 => &[VERSION, EPR, ELECTRICAL, CURRENT, SPEED],
+        Layout::ActiveV10 => &[VERSION, ELECTRICAL, CURRENT, SPEED, ACTIVE],
+        Layout::ActiveV12 => &[
+            VERSION, ELECTRICAL, SPEED, SBU, ACTIVE, OPERATING, USB, SIGNALING,
+        ],
+        Layout::ActiveV13 => &[
+            VERSION,
+            EPR,
+            ELECTRICAL,
+            CURRENT,
+            SPEED,
+            SBU,
+            ACTIVE,
+            OPERATING,
+            TECHNOLOGY,
+            USB,
+            SIGNALING_V13,
+        ],
+    };
+    let &(name, object, shift, width) = COMMON
+        .iter()
+        .chain(groups.iter().flat_map(|group| group.iter()))
+        .nth(index)?;
     let value = if width == 0 {
         match shift {
             1 => identity.current_assumed as u32,
@@ -146,9 +161,9 @@ pub fn field(report: &CableReport, index: usize) -> Option<Field> {
             _ => report.revision as u32,
         }
     } else if width == 32 {
-        report.objects[object]
+        report.objects[usize::from(object)]
     } else {
-        (report.objects[object] >> shift) & ((1u32 << width) - 1)
+        (report.objects[usize::from(object)] >> shift) & ((1u32 << width) - 1)
     };
     Some(Field { name, value })
 }

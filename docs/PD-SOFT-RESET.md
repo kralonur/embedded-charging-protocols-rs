@@ -14,7 +14,7 @@ One-shot trials do not enter reset/recovery paths.
 - A further protocol error before renegotiation completes, an unacknowledged
   reset, or failure to receive its Accept requires a mandatory Hard Reset.
 
-References: USB PD R3.2 V1.2 sections 7.1.1, 7.7 and 9.2.5.2, Table 7.1.
+References: USB PD R3.3 V1.0 sections 7.1.1, 7.7 and 9.2.5.2, Table 7.1.
 The session guards independently authorize engine transmissions. They do not
 initialize, recover or reset the transport. A malformed frame or local I/O
 fault ends the session instead of authorizing cleanup or a hot retry.

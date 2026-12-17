@@ -15,7 +15,7 @@ pub(super) enum Reset {
     /// Either reset completed: only fresh Source_Capabilities may follow.
     Capabilities,
     /// BIST Carrier Mode ended in PE_SNK_Transition_to_default without Hard
-    /// Reset (section 9.2.26.4.1.1): only fresh Source_Capabilities may follow.
+    /// Reset (section 9.2.28.1.1): only fresh Source_Capabilities may follow.
     /// Nothing else is a Shall Hard Reset case here, so anything else fails closed.
     Default,
 }
@@ -52,6 +52,7 @@ impl<L: Limits> State<'_, L> {
         self.sink_alert = None;
         self.sink_alert_pending = false;
         if let Some(selection) = self.selection {
+            selection.source_refresh.set(SourceRefresh::Idle);
             // Do not blindly resend an interrupted Alert after reset.
             if selection.sink_alert_armed.take().is_some() {
                 selection.sink_alert_deferred.set(true);

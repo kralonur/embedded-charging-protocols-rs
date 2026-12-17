@@ -1,6 +1,6 @@
 //! Offline PD2/PD3 SOP' Discover Identity response decoding.
-//! Authority: USB PD R3.2 V1.2 (2026-08-19), Tables 6.33, 6.42–6.44.
-//! Legacy PD2 is decoded separately; deprecated PD3/SVDM1 layouts stay raw.
+//! Authority: USB PD R3.3 V1.0 (2026-10-16), Tables 6.33, 6.45–6.52.
+//! Legacy PD2 is decoded separately from PD3/SVDM 1.0.
 //! Independent implementation: no upstream code is incorporated.
 //! Callers must first validate CRC, message type, revision and SOP' addressing.
 //! Advertised properties are not electrical qualification or permission to raise power.
@@ -17,7 +17,7 @@ pub(crate) const PD3_REVISION: u8 = 2;
 // Structured VDM header bit and command field (Table 6.33).
 pub(crate) const STRUCTURED_VDM: u32 = 1 << 15;
 pub(crate) const VDM_COMMAND_MASK: u32 = 0x1f;
-// Standard Discover Identity command (Table 6.34).
+// Standard Discover Identity command (Table 6.33).
 pub(crate) const DISCOVER_IDENTITY: u8 = 1;
 // Encoded SVDM Version 2.0 and 2.1 fields in bits 14..11 (Table 6.33).
 const SVDM_VERSION_2_0: u32 = 0x2000;
@@ -26,30 +26,30 @@ const SVDM_VERSION_2_1: u32 = 0x2800;
 const VDM_ACK: u32 = 1;
 const VDM_NAK: u32 = 2;
 const VDM_BUSY: u32 = 3;
-// ID Header Product Type encodings for passive and active cables (Table 6.35).
+// ID Header Product Type encodings for passive and active cables (Table 6.36).
 pub(crate) const PASSIVE_CABLE: u32 = 3;
 pub(crate) const ACTIVE_CABLE: u32 = 4;
-// Identity ACK: VDM header, ID Header, Cert Stat, Product and Cable VDO (Tables 6.35–6.44).
+// Identity ACK: VDM header, ID Header, Cert Stat, Product and Cable VDO (Figure 6.5).
 const MIN_IDENTITY_OBJECTS: usize = 5;
-// Active Cable VDO version 1.3 additionally requires Active Cable VDO 2 (Table 6.44).
-const MIN_ACTIVE_V13_OBJECTS: usize = 6;
-// SOP'' Controller Present bit, defined by the PD2 and active v1.3 layouts (Table 6.43).
+// Active Cable v1.1–1.3 additionally require Active Cable VDO 2 (Tables 6.48, 6.52).
+const MIN_ACTIVE_PAIR_OBJECTS: usize = 6;
+// SOP'' Controller Present bit in PD2 and active PD3 layouts (Tables 6.47, 6.49–6.51).
 const SECOND_CONTROLLER_PRESENT: u32 = 1 << 3;
-// VBUS Through Cable bit in active Cable VDOs (Table 6.43).
+// VBUS Through Cable bit in active Cable VDOs (Tables 6.47, 6.49–6.51).
 const VBUS_THROUGH_CABLE: u32 = 1 << 4;
-// Cable Current Handling Capability encodings and their currents in mA (Tables 6.42–6.43).
+// Cable Current Handling Capability encodings and currents in mA (Tables 6.45–6.47, 6.49–6.50).
 const CURRENT_3A_CODE: u32 = 1;
 const CURRENT_5A_CODE: u32 = 2;
 const CURRENT_3A_MA: u16 = 3_000;
 const CURRENT_5A_MA: u16 = 5_000;
 // Modern Cable VDO voltage encodings: code 3 is 50 V; all others decode as 20 V
-// under R3.2 V1.2's receiver rules, including deprecated 30/40 V (Tables 6.42–6.43).
+// under the receiver rules for deprecated 30/40 V (Tables 6.45, 6.47).
 const VOLTAGE_50V_CODE: u32 = 3;
 const VOLTAGE_50V_MV: u32 = 50_000;
 const VOLTAGE_20V_MV: u32 = 20_000;
-// EPR Mode Capable bit in supported modern Cable VDOs (Tables 6.42–6.43).
+// EPR Mode Capable bit in supported modern Cable VDOs (Tables 6.45, 6.47).
 const EPR_CAPABLE: u32 = 1 << 17;
-// Supported Cable VDO Version field encodings (Tables 6.42–6.43).
+// Supported Cable VDO Version field encodings (Tables 6.45, 6.47, 6.50–6.51).
 const PASSIVE_V10_VERSION: u8 = 0;
 const ACTIVE_V13_VERSION: u8 = 3;
 
@@ -73,9 +73,15 @@ pub enum Layout {
     PassiveV10,
     ActiveV13,
     Unknown,
+    /// PD3 SVDM 1.0 passive or active (Tables 6.46, 6.49).
+    Svdm10,
+    /// SVDM 2.0 active v1.0 (Table 6.50).
+    ActiveV10,
+    /// SVDM 2.0 active v1.1 or v1.2 (Tables 6.51–6.52).
+    ActiveV12,
 }
 
-/// Normalize SVDM major values as required by v1.2 Table 6.33.
+/// Normalize SVDM major values as required by Table 6.33.
 /// Reserved major 2/3 is received as 2.x, but the raw header is retained.
 pub fn svdm_version(header: u32) -> Result<u32, Error> {
     if (header >> 13) & 3 == 0 {
@@ -94,7 +100,7 @@ pub struct Identity<'a> {
     pub raw: &'a [u32],
     pub kind: CableKind,
     pub layout: Layout,
-    /// v1.2 passive reserved-current encodings require a 3A receiver default.
+    /// Reserved passive cable current codes default to 3 A (Table 6.45).
     pub current_assumed: bool,
     pub vid: u16,
     pub pid: u16,
@@ -106,6 +112,7 @@ pub struct Identity<'a> {
     pub epr_capable: Option<bool>,
     /// Version-dependent raw speed code; deliberately not a marketing label.
     pub speed_code: u8,
+    /// Raw bits 23..21; a version only for SVDM 2.x.
     pub cable_vdo_version: u8,
 }
 
@@ -130,9 +137,10 @@ pub fn second_controller(report: &CableReport) -> Option<bool> {
         return None;
     };
     match identity.layout {
-        Layout::Pd2 | Layout::ActiveV13 => Some(report.objects[4] & SECOND_CONTROLLER_PRESENT != 0),
-        Layout::PassiveV10 => Some(false),
         Layout::Unknown => None,
+        Layout::PassiveV10 => Some(false),
+        Layout::Svdm10 if identity.kind == CableKind::Passive => Some(false),
+        _ => Some(report.objects[4] & SECOND_CONTROLLER_PRESENT != 0),
     }
 }
 
@@ -188,6 +196,9 @@ pub fn decode(objects: &[u32], revision: u8) -> Result<Response<'_>, Error> {
     let version = ((cable >> 21) & 7) as u8;
     let layout = match (revision, svdm, kind, version) {
         (PD2_REVISION, 0, _, _) => Layout::Pd2,
+        (PD3_REVISION, 0, _, _) => Layout::Svdm10,
+        (PD3_REVISION, SVDM_VERSION_2_0, CableKind::Active, 0) => Layout::ActiveV10,
+        (PD3_REVISION, SVDM_VERSION_2_0, CableKind::Active, 1 | 2) => Layout::ActiveV12,
         (
             PD3_REVISION,
             SVDM_VERSION_2_0 | SVDM_VERSION_2_1,
@@ -203,39 +214,41 @@ pub fn decode(objects: &[u32], revision: u8) -> Result<Response<'_>, Error> {
         _ => Layout::Unknown,
     };
     let modern = matches!(layout, Layout::PassiveV10 | Layout::ActiveV13);
-    if layout == Layout::ActiveV13 && objects.len() < MIN_ACTIVE_V13_OBJECTS {
+    let passive_default =
+        kind == CableKind::Passive && matches!(layout, Layout::PassiveV10 | Layout::Svdm10);
+    if matches!(layout, Layout::ActiveV12 | Layout::ActiveV13)
+        && objects.len() < MIN_ACTIVE_PAIR_OBJECTS
+    {
         return Err(Error::Length);
     }
     Ok(Response::Identity(Identity {
         raw: objects,
         kind,
         layout,
-        current_assumed: layout == Layout::PassiveV10 && matches!((cable >> 5) & 3, 0 | 3),
+        current_assumed: passive_default && matches!((cable >> 5) & 3, 0 | 3),
         vid: objects[1] as u16,
         pid: (objects[3] >> 16) as u16,
         bcd_device: objects[3] as u16,
         certification: objects[2],
-        current_ma: if layout != Layout::Unknown
+        // Table 6.51 does not define bits 6..5 for the v1.1/v1.2 pair.
+        current_ma: if !matches!(layout, Layout::Unknown | Layout::ActiveV12)
             && (kind == CableKind::Passive || cable & VBUS_THROUGH_CABLE != 0)
         {
             match (cable >> 5) & 3 {
                 CURRENT_3A_CODE => Some(CURRENT_3A_MA),
                 CURRENT_5A_CODE => Some(CURRENT_5A_MA),
-                _ if layout == Layout::PassiveV10 => Some(CURRENT_3A_MA),
+                _ if passive_default => Some(CURRENT_3A_MA),
                 _ => None,
             }
         } else {
             None
         },
-        maximum_voltage_mv: if modern {
-            // v1.2: deprecated 30V/40V encodings are received as 20V.
-            Some(if (cable >> 9) & 3 == VOLTAGE_50V_CODE {
-                VOLTAGE_50V_MV
-            } else {
-                VOLTAGE_20V_MV
-            })
-        } else {
-            None
+        maximum_voltage_mv: match layout {
+            Layout::Unknown | Layout::Pd2 => None,
+            // SVDM 1.0 uses bits 23..21; all encodings default to 20 V.
+            Layout::Svdm10 => Some(VOLTAGE_20V_MV),
+            _ if (cable >> 9) & 3 == VOLTAGE_50V_CODE => Some(VOLTAGE_50V_MV),
+            _ => Some(VOLTAGE_20V_MV),
         },
         epr_capable: modern.then_some(cable & EPR_CAPABLE != 0),
         speed_code: (cable & 7) as u8,

@@ -8,20 +8,20 @@ use usbpd::protocol_layer::message::data::source_capabilities::{
 const MODE_HEADER: u16 = EPR_MODE_HEADER;
 /// Message Header PD3 revision code, bits 7:6 (Table 6.2).
 const PD3_REVISION: u16 = 0x0080;
-/// Extended Control EPR_KeepAlive/ACK, Chunk 0, two-byte data (section 6.5.14).
+/// Extended Control EPR_KeepAlive/ACK, Chunk 0, two-byte data (section 6.5.17).
 const KEEP_HEADER: u16 = EPR_KEEP_ALIVE_HEADER;
 const KEEP_BODY: [u8; 4] = EPR_KEEP_ALIVE_BODY;
-/// ECDB type values for Get_Sink_Cap and KeepAlive_Ack (section 6.5.14).
+/// ECDB type values for Get_Sink_Cap and KeepAlive_Ack (Table 6.72).
 const GET_SINK_CAP: u8 = 2;
 const KEEP_ALIVE_ACK: u8 = 4;
-/// Mode actions in the most significant byte of the EPR Mode DO (Table 6.49).
+/// Mode actions in the most significant byte of the EPR Mode DO (Table 6.28).
 const ACTION_ENTER: u8 = EPR_ENTER;
 const ACTION_ACK: u8 = EPR_ENTER_ACK;
 const ACTION_SUCCEEDED: u8 = EPR_ENTER_SUCCEEDED;
 const ACTION_FAILED: u8 = EPR_ENTER_FAILED;
 const ACTION_EXIT: u8 = EPR_EXIT;
 /// Source Extended Control kind, and Sink EPR_Sink_Capabilities header without
-/// object count (Tables 6.2, 6.47). Chunk 1 request fields from Table 6.48.
+/// object count (Tables 6.2, 6.56). Chunk 1 request fields from Table 6.57.
 const EXTENDED_CONTROL_KIND: u16 = 0x9010;
 const SINK_CAPABILITIES_HEADER: u16 = 0x8092;
 const SINK_CHUNK_REQUEST_KIND: u16 = 0x9012;
@@ -114,7 +114,7 @@ impl EprWire {
     pub fn ready(&self) -> bool {
         self.phase == Phase::Active && !self.busy()
     }
-    /// Our Enter, KeepAlive or Exit was Discarded unsent (section 6.11): return
+    /// Our Enter, KeepAlive or Exit was Discarded unsent (section 7.3): return
     /// to the phase it left, so the retry is authorized again.
     pub fn transmit_deferred(&mut self) {
         self.phase = match self.phase {
@@ -135,7 +135,7 @@ impl EprWire {
         })
     }
     /// Reset the chunk boundary after Soft Reset, preserving EPR mode.
-    /// EPR objects must follow the seven SPR positions (section 6.5.15.1).
+    /// EPR objects must follow the seven SPR positions (section 6.5.18).
     pub fn valid_spr_prefix(&self) -> bool {
         let caps = SourceCapabilities::new_with_pdos(
             self.objects().into_iter().map(parse_raw_pdo).collect(),
@@ -258,6 +258,15 @@ impl EprWire {
                 == EXTENDED_CHUNKED | 2;
         if control && bytes[4] == GET_SINK_CAP && matches!(self.phase, Phase::Spr | Phase::Active) {
             self.sink_reply = Some(0);
+            return true;
+        }
+        // Section 9.2.27.2.1: only before Enter ACK may Not_Supported
+        // terminate entry normally, without disturbing the SPR contract.
+        if self.phase == Phase::Ack
+            && kind == ControlMessageType::NotSupported as u16
+            && bytes.len() == HEADER_BYTES
+        {
+            self.phase = Phase::Spr;
             return true;
         }
         if kind == EPR_MODE_KIND && bytes.len() == 6 {

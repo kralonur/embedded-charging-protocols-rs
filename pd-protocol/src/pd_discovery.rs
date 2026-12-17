@@ -17,19 +17,19 @@ const ACCEPT: u16 = 3;
 // Mask for Control type, zero objects/Extended and MessageID 0; ignore revision
 // and reserved/data-role bits for a Cable Plug Accept (Tables 6.2, 6.4).
 const RESET_ACCEPT_MASK: u16 = 0xfe1f;
-// Cable Plug bit in a SOP'/SOP'' Message Header (Table 6.3).
+// Cable Plug bit in a SOP'/SOP'' Message Header (Table 6.2).
 const CABLE_PLUG: u16 = 1 << 8;
 // Message Type field and its combination with Extended; object count and
 // MessageID are checked separately (Table 6.2).
 const MESSAGE_TYPE_MASK: u16 = 0x1f;
 const MESSAGE_KIND_MASK: u16 = 0x801f;
-// ID Header Modal Operation Supported bit, allowing SVID discovery (Table 6.35).
+// ID Header Modal Operation Supported bit, allowing SVID discovery (Table 6.34).
 const MODAL_OPERATION_SUPPORTED: u32 = 1 << 26;
 // Vendor_Defined Data Message type (Table 6.5).
 const VENDOR_DEFINED: u16 = 15;
 // VDM request template: one Data Object, type 15; revision and MessageID supplied (Table 6.2).
 const VDM_REQUEST_HEADER: u16 = 0x100f;
-// Standard Structured VDM discovery commands (Table 6.34).
+// Standard Structured VDM discovery commands (Table 6.33).
 const DISCOVER_SVIDS: u8 = 2;
 const DISCOVER_MODES: u8 = 3;
 // Discover Identity request VDMs: USB-IF SVID, Structured, SVDM 2.1 or 1.0,
@@ -48,18 +48,18 @@ const NOT_SUPPORTED: u16 = 16;
 const CONTROL_KIND_MASK: u16 = 0x701f;
 // Extended Message bit in the Message Header (Table 6.2).
 const EXTENDED: u16 = 1 << 15;
-// Extended Status and Manufacturer_Info Message types (Table 6.47).
+// Extended Status and Manufacturer_Info Message types (Table 6.56).
 const STATUS_MESSAGE: u8 = 2;
 const MANUFACTURER_INFO_MESSAGE: u8 = 7;
 // Supported complete Manufacturer_Info block: VID/PID plus at least a terminator,
-// bounded by the single-Chunk payload ceiling (Tables 6.48, 6.57).
+// bounded by the single-Chunk payload ceiling (Tables 6.57, 6.66).
 const MIN_MANUFACTURER_BYTES: usize = 5;
 const MAX_CHUNK_BYTES: usize = 26;
-// Cable Status requires the first two SDB bytes in this profile (Table 6.51).
+// Cable Status requires the first two SDB bytes in this profile (Table 6.61).
 const MIN_STATUS_BYTES: usize = 2;
-// Get_Manufacturer_Info: PD3 Extended, one object, type 6 (Tables 6.2, 6.47).
+// Get_Manufacturer_Info: PD3 Extended, one object, type 6 (Tables 6.2, 6.56).
 const GET_MANUFACTURER_HEADER: u16 = 0x9086;
-// Chunk 0, Data Size 2; Manufacturer Info Target/Ref 0 (Tables 6.48, 6.56).
+// Chunk 0, Data Size 2; Manufacturer Info Target/Ref 0 (Tables 6.57, 6.65).
 const GET_MANUFACTURER_BODY: [u8; 4] = [2, 0x80, 0, 0];
 // Get_Status Control Message at PD3, ID 0 (Tables 6.2, 6.4).
 const GET_STATUS_HEADER: u16 = 0x0092;
@@ -122,8 +122,8 @@ pub trait Transport {
 /// Reset the Cable Plug's Protocol Layer before talking to it (§6.3.13, §7.1.1:
 /// a SOP' Soft_Reset resets that plug only). A plug kept powered by the Source's
 /// VCONN keeps the last MessageID it stored, also from the Source's own SOP'
-/// traffic, and drops a repeat after GoodCRC (§7.32.3), so a fresh MessageID 0
-/// request can go unanswered. Soft_Reset is exempt from that check (§7.32.3) and
+/// traffic, and drops a repeat after GoodCRC (§7.32.1.2), so a fresh MessageID 0
+/// request can go unanswered. Soft_Reset is exempt from that check (§7.32.1.2) and
 /// carries our highest revision; the Accept carries the plug's (§6.1.3.2).
 /// `Ok(Err(..))` reports why no identity request may follow.
 async fn synchronize<T: Transport>(t: &mut T) -> Result<Result<u8, Sync>, T::Error> {

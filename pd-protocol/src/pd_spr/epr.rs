@@ -2,24 +2,24 @@
 use super::*;
 use source_capabilities::{Augmented, PowerDataObject};
 
-/// EPR AVS range starts at 15 V (section 10.2.3.2).
+/// EPR AVS range starts at 15 V (Table 4.4).
 pub const EPR_AVS_MIN_MV: u32 = 15_000;
-/// EPR fixed voltages defined by section 6.5.15.1; never invent a 30 V fixed PDO.
+/// EPR fixed voltages defined by section 6.5.18; never invent a 30 V fixed PDO.
 const EPR_FIXED_MV: [u32; 3] = [28_000, 36_000, 48_000];
-/// EPR AVS APDO discriminator and voltage field width (Table 6.12).
+/// EPR AVS APDO discriminator and voltage field width (Tables 6.16, 6.17).
 const EPR_AVS_TYPE: u32 = 0xd000_0000;
-/// Sink capability in every RDO, not in the Sink Fixed Supply PDO (section 6.4.2.7).
+/// Sink capability in every RDO, not in the Sink Fixed Supply PDO (section 6.4.2.1.10).
 pub const EPR_RDO_CAPABLE: u32 = 1 << 22;
-/// SPR prefix length in EPR Capabilities (section 6.5.15.1).
+/// SPR prefix length in EPR Capabilities (sections 6.5.18, 6.5.19).
 pub const SPR_OBJECTS: usize = MAX_OBJECTS;
-/// PD3 Sink/UFP wire headers without MessageID (Tables 6.2, 6.5, 6.47).
+/// PD3 Sink/UFP wire headers without MessageID (Tables 6.2, 6.5, 6.56).
 pub const EPR_REQUEST_HEADER: u16 = 0x2089;
 pub const EPR_MODE_HEADER: u16 = 0x108a;
 pub const EPR_MODE_KIND: u16 = 0x100a;
-/// EPR_KeepAlive Extended Control, Chunk 0, Data Size 2 (section 6.5.14.3).
+/// EPR_KeepAlive Extended Control, Chunk 0, Data Size 2 (section 6.5.17.3).
 pub const EPR_KEEP_ALIVE_HEADER: u16 = 0x9090;
 pub const EPR_KEEP_ALIVE_BODY: [u8; 4] = [2, 0x80, 3, 0];
-/// EPR_Mode actions, carried in byte 3 of the Data Object (Table 6.49).
+/// EPR_Mode actions, carried in byte 3 of the Data Object (Table 6.28).
 pub const EPR_ENTER: u8 = 1;
 pub const EPR_ENTER_ACK: u8 = 2;
 pub const EPR_ENTER_SUCCEEDED: u8 = 3;
@@ -32,8 +32,10 @@ pub enum EprState {
     Entering,
     Active,
     Exiting,
-    /// Source's EPR_Mode Enter Failed data byte (section 6.4.10).
+    /// Source's EPR_Mode Enter Failed data byte (section 6.4.9).
     Failed(u8),
+    /// Not_Supported before Enter ACK; still in SPR (section 9.2.27.2.1).
+    NotSupported,
     Timeout,
     Deferred,
 }
@@ -57,7 +59,7 @@ pub fn epr_pdps<L: Limits>() -> Option<(u8, u8, u8)> {
 }
 
 /// EPR Sink_Capabilities: identical SPR prefix, zero padded to seven, then
-/// fixed EPR targets and a 15 V..caller ceiling AVS APDO (section 6.5.15.1).
+/// fixed EPR targets and a 15 V..caller ceiling AVS APDO (section 6.5.19).
 pub fn epr_sink_capabilities<L: Limits>() -> Option<([u32; EPR_OBJECTS], usize)> {
     let (_, operational, _) = epr_pdps::<L>()?;
     let (spr, count) = sink_capabilities::<L>(true)?;

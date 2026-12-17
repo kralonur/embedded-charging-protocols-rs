@@ -3,7 +3,8 @@
 //! Callers supply transport, request policy, advertised facts and storage.
 //! [`pd_spr::Limits`] and [`pd_discovery::Transport`] define those boundaries.
 //! This implements the fixed/PPS and cable-inspection subset, not a complete
-//! PD stack.
+//! PD stack. Unless otherwise noted, PD references use the USB Power Delivery
+//! Specification, Revision 3.3, Version 1.0 (October 16, 2026).
 #![no_std]
 
 #[cfg(test)]

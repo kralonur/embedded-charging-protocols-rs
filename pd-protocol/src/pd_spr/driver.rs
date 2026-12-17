@@ -339,13 +339,10 @@ impl<D: Driver, L: Limits> Driver for Borrowed<'_, '_, D, L> {
                     && (!pd_partner::is_port_query(query)
                         || state.selection.is_some_and(|s| s.port_query_armed(query)))
             });
-        // EPR_Get_Source_Cap only as armed by policy, once, from an idle PD3
-        // contract (`Limits::EPR_OFFER`): exactly its bytes.
-        let is_epr_request = bytes.len() == 6 && {
+        // PE_SNK_Get_Source_Cap: one policy-armed request from idle PD3.
+        let caps_ready = {
             let state = self.shared.borrow();
-            let header = u16::from_le_bytes([bytes[0], bytes[1]]);
             state.mode == Mode::Maintained
-                && state.epr_query
                 && state.query_pending.is_none()
                 && !state.pps_status_pending
                 && !state.request_in_flight
@@ -353,9 +350,22 @@ impl<D: Driver, L: Limits> Driver for Borrowed<'_, '_, D, L> {
                 && !state.caps_reply
                 && state.partner_revision == 2
                 && state.established.is_some()
-                && header & HEADER_WITHOUT_ID_MASK == EPR_GET_SOURCE_CAP_HEADER
-                && bytes[2..] == EPR_GET_SOURCE_CAP_BODY
         };
+        let spr_request = self.shared.borrow().selection.filter(|selection| {
+            caps_ready
+                && bytes.len() == HEADER_BYTES
+                && u16::from_le_bytes([bytes[0], bytes[1]]) & HEADER_WITHOUT_ID_MASK
+                    == GET_SOURCE_CAP_HEADER
+                && selection.source_refresh_armed()
+                && !self.shared.borrow().epr_wire.busy()
+                && !self.shared.borrow().epr_wire.active()
+        });
+        let is_epr_request = caps_ready
+            && self.shared.borrow().epr_query
+            && bytes.len() == 6
+            && u16::from_le_bytes([bytes[0], bytes[1]]) & HEADER_WITHOUT_ID_MASK
+                == EPR_GET_SOURCE_CAP_HEADER
+            && bytes[2..] == EPR_GET_SOURCE_CAP_BODY;
         // The chunking layer's request for the next Chunk of that answer.
         let is_epr_chunk_request = bytes.len() == 6 && {
             let state = self.shared.borrow();
@@ -448,7 +458,7 @@ impl<D: Driver, L: Limits> Driver for Borrowed<'_, '_, D, L> {
             } else if is_epr_request {
                 state.epr_query = false;
                 state.epr_pending = true;
-            } else if is_epr_chunk_request || is_epr_signal {
+            } else if spr_request.is_some() || is_epr_chunk_request || is_epr_signal {
             } else if is_reset_accept {
                 state.reset = Reset::Capabilities;
                 state.recovering = true;
@@ -493,7 +503,25 @@ impl<D: Driver, L: Limits> Driver for Borrowed<'_, '_, D, L> {
             return pending().await;
         }
         match self.driver.transmit(bytes).await {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                if let Some(selection) = spr_request {
+                    selection.source_refresh.set(SourceRefresh::Sent);
+                }
+                Ok(())
+            }
+            Err(DriverTxError::Deferred) if let Some(selection) = spr_request => {
+                if let SourceRefresh::Armed(attempts) = selection.source_refresh.get() {
+                    if attempts + 1 < L::SESSION_POLICY.query_max_deferrals {
+                        selection
+                            .source_refresh
+                            .set(SourceRefresh::Due(attempts + 1));
+                        selection.cool_down();
+                    } else {
+                        selection.source_refresh.set(SourceRefresh::Idle);
+                    }
+                }
+                Err(DriverTxError::Deferred)
+            }
             // Unsent: the engine is back in Ready. Asked again after the
             // caller's cooldown, up to its unsent-attempt limit.
             Err(DriverTxError::Deferred) if is_epr_request => {
@@ -618,7 +646,7 @@ impl<D: Driver, L: Limits> Driver for Borrowed<'_, '_, D, L> {
         let extended = (header & HEADER_EXTENDED != 0
             && length >= HEADER_BYTES + EXTENDED_HEADER_BYTES)
             .then(|| u16::from_le_bytes([buffer[2], buffer[3]]));
-        // Table 6.48 framing only for Extended Messages: they are answered or
+        // Table 6.57 framing only for Extended Messages: they are answered or
         // classified, never assembled. Ordinary Messages must parse.
         let framed = if header & HEADER_EXTENDED != 0 {
             extended.is_some_and(|extended| {
@@ -759,7 +787,7 @@ impl<D: Driver, L: Limits> Driver for Borrowed<'_, '_, D, L> {
         if pps_status_pending {
             // PE_SNK_Get_PPS_Status: only PD3 PPS_Status as one Chunk (Chunked,
             // Chunk 0, no Chunk request, Data Size 4, two Data Objects; Tables
-            // 6.48, 6.58) or Not_Supported answer it. Any other well-formed
+            // 6.57, 6.67) or Not_Supported answer it. Any other well-formed
             // Message is a Protocol Error (section 9.2.5.2.1). A malformed one,
             // or a PPS_Status without that exact PPSSDB, fails closed.
             // Extended Header bit 9 is Reserved and ignored.
@@ -796,8 +824,30 @@ impl<D: Driver, L: Limits> Driver for Borrowed<'_, '_, D, L> {
                 pending().await
             };
         }
+        // Only a matching SPR answer may proceed to normal evaluation. Other
+        // well-formed messages are Protocol Errors, as for the EPR offer below.
+        if self
+            .shared
+            .borrow()
+            .selection
+            .is_some_and(|selection| selection.source_refresh.get() == SourceRefresh::Sent)
+            && !(framed
+                && same_revision
+                && objects > 0
+                && header & HEADER_KIND_MASK == DataMessageType::SourceCapabilities as u16)
+        {
+            if framed && same_revision && header & HEADER_KIND_MASK != EPR_SOURCE_CAPABILITIES_KIND
+            {
+                if self.shared.borrow_mut().protocol_error() {
+                    return Ok(length);
+                }
+            } else {
+                self.shared.borrow_mut().fail(Error::Peer);
+            }
+            return pending().await;
+        }
         if self.shared.borrow().epr_pending {
-            // PE_SNK_Get_Source_Cap for the EPR offer (section 8.3.3.3.12): only
+            // PE_SNK_Get_Source_Cap for the EPR offer (section 9.2.4.12): only
             // the expected Chunk of PD3 EPR_Source_Capabilities. Not_Supported or
             // another well-formed Message at this revision is answered with
             // Soft_Reset by this engine, so it is a Protocol Error here. A new
@@ -1116,7 +1166,7 @@ impl<D: Driver, L: Limits> Driver for Borrowed<'_, '_, D, L> {
                 }
                 Ok(length)
             }
-            // PE_BIST_Test_Mode / PE_BIST_Carrier_Mode (section 9.2.26.4) at vSafe5V only.
+            // PE_BIST_Test_Mode / PE_BIST_Carrier_Mode (section 9.2.28) at vSafe5V only.
             MessageType::Data(DataMessageType::Bist)
                 if ready
                     && length >= 6

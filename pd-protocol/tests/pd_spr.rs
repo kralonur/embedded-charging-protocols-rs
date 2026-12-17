@@ -1236,7 +1236,7 @@ fn maintained_unsupported_controls_use_revision_appropriate_response() {
 
 #[test]
 fn dr_swap_and_vconn_swap_get_reject_at_either_revision_and_ready_continues() {
-    // Section 7.12.1, PD2 V1.3 section 6.3.9: Accept, Wait or Reject; this UFP
+    // Section 7.12.1: Accept, Wait or Reject; this UFP
     // keeps its Data Role. Section 7.13: not the VCONN Source in Ready, so Reject.
     // One Reject per swap request, none for a retransmission.
     for revision in [1u8, 2] {
@@ -1273,7 +1273,7 @@ fn dr_swap_and_vconn_swap_get_reject_at_either_revision_and_ready_continues() {
 
 #[test]
 fn bist_test_data_at_vsafe5v_sends_nothing_until_hard_reset() {
-    // Sections 6.4.3.1, 9.2.26.4.2: on the vSafe5V contract (object 1) BIST Test
+    // Sections 6.4.3.1, 9.2.28.2: on the vSafe5V contract (object 1) BIST Test
     // Data stops every response, Soft_Reset handling and user Request.
     let selection = pd_spr::Selection::new();
     let state = Rc::new(RefCell::new(InteractiveState {
@@ -1327,7 +1327,7 @@ fn bist_test_data_at_vsafe5v_sends_nothing_until_hard_reset() {
 
 #[test]
 fn bist_carrier_mode_at_vsafe5v_then_only_fresh_capabilities() {
-    // Section 9.2.26.4.1.1: one carrier, then PE_SNK_Transition_to_default without
+    // Section 9.2.28.1.1: one carrier, then PE_SNK_Transition_to_default without
     // Hard Reset. Fresh Source_Capabilities renegotiate; any other Message fails
     // closed (no Shall Hard Reset applies).
     for fresh in [true, false] {
@@ -1550,7 +1550,7 @@ fn bist_and_received_not_supported_get_goodcrc_only() {
 }
 
 #[test]
-fn pd3_get_revision_returns_revision_3_2_version_1_2() {
+fn pd3_get_revision_returns_revision_3_3_version_1_0() {
     let (tx, trace, outcome) =
         after_contract::<Never>(2, vec![packet(24, 3, &[]), packet(24, 3, &[])]);
     assert!(outcome.is_none());
@@ -1560,7 +1560,7 @@ fn pd3_get_revision_returns_revision_3_2_version_1_2() {
         "a retransmitted Get_Revision is not answered twice"
     );
     assert_eq!(tx_header(&tx[1]), 0x128c);
-    assert_eq!(tx[1][2..], 0x3212_0000u32.to_le_bytes());
+    assert_eq!(tx[1][2..], 0x3310_0000u32.to_le_bytes());
     assert_eq!(trace.revisions_sent, 1);
     assert_eq!(trace.not_supported_sent, 0);
 }
@@ -1600,7 +1600,7 @@ fn pd2_ignores_vdms_and_rejects_pd3_only_messages() {
         vec![packet(15, 3, &[0xff00_8001]), packet(3, 4, &[0x5000_0000])],
     );
     assert!(outcome.is_none());
-    assert_eq!(tx.len(), 2, "PD2 V1.3: unsupported VDMs are Ignored");
+    assert_eq!(tx.len(), 2, "PD2: unsupported VDMs are Ignored");
     assert_eq!(trace.not_supported_sent, 0);
     for message in [
         packet(6, 3, &[0x1000_0000]),
@@ -1652,7 +1652,7 @@ fn multi_chunk_message_waits_for_chunking_not_supported_timer() {
     assert_eq!(tx_header(&tx[1]), 0x0290);
     assert_eq!(tx[2][2..], SINK_CAPS);
     assert_eq!(trace.not_supported_sent, 1);
-    // Table 6.48: an Invalid Chunk Number is Ignored.
+    // Table 6.57: an Invalid Chunk Number is Ignored.
     let (tx, trace, outcome) = after_contract::<Ticks>(
         2,
         vec![extended(30, 3, 0x8000 | 12 << 11 | 40, &[0; 2], true)],
@@ -3116,7 +3116,7 @@ fn a_soft_reset_discards_a_queued_change_and_requests_the_established_target() {
     });
 }
 
-/// Source_Capabilities_Extended block (Table 6.50): VID 291Ah, PID 1234h, FW 1,
+/// Source_Capabilities_Extended block (Table 6.59): VID 291Ah, PID 1234h, FW 1,
 /// HW 2, holdup 3 ms, LPS, IEC 62368-1 TS1, External Supply, 65 W SPR, 0 W EPR.
 const SCEDB: [u8; 25] = [
     0x1a, 0x29, 0x34, 0x12, 0, 0, 0, 0, 1, 2, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 65, 0,
@@ -3520,6 +3520,117 @@ fn answer_session_queries(
         .push_back(extended(2, 7, 0x8000 | status.len() as u16, status, true));
     assert!(poll().is_pending());
     assert_eq!(state.borrow().tx.len(), 6);
+}
+
+#[test]
+fn power_update_defers_then_renegotiates_only_the_established_target() {
+    // Table 6.4: Get_Source_Cap. Table 6.25: Update Power Capabilities.
+    query_session::<Never>(2, 7, |selection, state, trace, defer, poll| {
+        let established = selection.established_target();
+        defer.set(1);
+        state.borrow_mut().rx.push_back(packet(6, 3, &[1 << 15]));
+        assert_eq!(at(state, poll, 0), 1);
+        assert_eq!(defer.get(), 0);
+        assert_eq!(at(state, poll, 99), 1);
+        assert_eq!(at(state, poll, 100), 2);
+        assert_eq!(state.borrow().tx[1], [0x87, 0x02]);
+        // A newly offered higher voltage must not change the selected PDO.
+        state
+            .borrow_mut()
+            .rx
+            .push_back(packet(1, 4, &[fixed(5000, 3000), fixed(15000, 3000)]));
+        assert!(poll().is_pending());
+        assert_eq!(state.borrow().tx[2][2..], state.borrow().tx[0][2..]);
+        state
+            .borrow_mut()
+            .rx
+            .extend([packet(3, 5, &[]), packet(6, 6, &[])]);
+        assert_eq!(at(state, poll, 101), 3);
+        assert_eq!(selection.established_target(), established);
+        assert_eq!(trace.borrow().soft_resets_sent, 0);
+    });
+}
+
+#[test]
+fn power_update_rediscovers_the_battery_and_only_refreshes_its_status() {
+    use pd_protocol::pd_partner::PartnerQuery::*;
+    query_session::<Never>(2, 0, |selection, state, _, _, poll| {
+        answer_session_queries(state, poll, &[40, 6, 0, 0, 2, 0, 1]);
+        let contract = selection.established_target();
+        let now = pd_spr::QUERY_SETTLE_MS + 100;
+        let mut caps = SCEDB;
+        caps[22] = 1; // Table 6.59: one fixed battery.
+        for reply in [
+            packet(6, 0, &[1 << 15]),
+            packet(1, 1, &[fixed(5000, 3000)]),
+            packet(3, 2, &[]),
+            packet(6, 3, &[]),
+            extended(1, 4, 0x8019, &caps, true),
+            packet(16, 5, &[]),
+            packet(16, 6, &[]),
+            packet(16, 7, &[]),
+        ] {
+            state.borrow_mut().rx.push_back(reply);
+            at(state, poll, now);
+        }
+        assert_eq!(state.borrow().tx.len(), 12);
+        assert_eq!(
+            query_kind(&state.borrow().tx[10]),
+            Some(BatteryCapabilities(0))
+        );
+        assert_eq!(query_kind(&state.borrow().tx[11]), Some(BatteryStatus(0)));
+        // Table 6.25: battery 1 is unrelated, battery 0 is the tracked one.
+        state
+            .borrow_mut()
+            .rx
+            .push_back(packet(6, 0, &[1 << 25 | 1 << 21]));
+        assert_eq!(at(state, poll, now + 100), 12);
+        state
+            .borrow_mut()
+            .rx
+            .push_back(packet(6, 1, &[1 << 25 | 1 << 20]));
+        assert_eq!(at(state, poll, now + 101), 13);
+        assert_eq!(query_kind(&state.borrow().tx[12]), Some(BatteryStatus(0)));
+        assert_eq!(selection.established_target(), contract);
+    });
+}
+
+#[test]
+fn update_alert_reopens_only_affected_queries_after_ams_repeat() {
+    use pd_protocol::pd_partner::{Answer, PartnerQuery};
+    query_session::<Never>(2, 0, |selection, state, trace, _, poll| {
+        answer_session_queries(state, poll, &[40, 6, 0, 0, 2, 0, 1]);
+        let contract = selection.established_target();
+        // Table 6.25: informational + revision + discovery. There has been
+        // no explicit port scan, so this cannot authorize a new discovery.
+        state.borrow_mut().rx.push_back(packet(6, 0, &[0x7000]));
+        let now = pd_spr::QUERY_SETTLE_MS;
+        assert_eq!(at(state, poll, now + 99), 6);
+        let info = selection.partner_info();
+        assert_eq!(info.revision, Answer::Pending);
+        assert_eq!(info.manufacturer, Answer::Pending);
+        assert_eq!(info.source_extended, Answer::NotSupported);
+        assert_eq!(info.port, None);
+        assert_eq!(at(state, poll, now + 100), 7);
+        assert_eq!(
+            query_kind(&state.borrow().tx[6]),
+            Some(PartnerQuery::Revision)
+        );
+        state
+            .borrow_mut()
+            .rx
+            .push_back(packet(12, 1, &[0x3310_0000]));
+        assert!(poll().is_pending());
+        assert_eq!(
+            query_kind(&state.borrow().tx[7]),
+            Some(PartnerQuery::ManufacturerInfo)
+        );
+        state.borrow_mut().rx.push_back(packet(16, 2, &[]));
+        assert_eq!(at(state, poll, now + 500), 8);
+        assert!(matches!(selection.partner_info().revision, Answer::Value(r) if r.minor == 3));
+        assert_eq!(selection.established_target(), contract);
+        assert_eq!(trace.borrow().soft_resets_sent, 0);
+    });
 }
 
 #[test]

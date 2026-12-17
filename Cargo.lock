@@ -220,8 +220,8 @@ dependencies = [
 
 [[package]]
 name = "usbpd"
-version = "3.1.0"
-source = "git+https://github.com/kralonur/usbpd?rev=714d82a71269d744ab0dba531b58970cb118a7fb#714d82a71269d744ab0dba531b58970cb118a7fb"
+version = "4.0.0"
+source = "git+https://github.com/kralonur/usbpd?rev=599547121e8ca0eee1ba776de86ede92dcee4a4f#599547121e8ca0eee1ba776de86ede92dcee4a4f"
 dependencies = [
  "byteorder",
  "embassy-futures",
@@ -234,8 +234,8 @@ dependencies = [
 
 [[package]]
 name = "usbpd-traits"
-version = "2.1.0"
-source = "git+https://github.com/kralonur/usbpd?rev=714d82a71269d744ab0dba531b58970cb118a7fb#714d82a71269d744ab0dba531b58970cb118a7fb"
+version = "3.0.0"
+source = "git+https://github.com/kralonur/usbpd?rev=599547121e8ca0eee1ba776de86ede92dcee4a4f#599547121e8ca0eee1ba776de86ede92dcee4a4f"
 dependencies = [
  "thiserror",
 ]

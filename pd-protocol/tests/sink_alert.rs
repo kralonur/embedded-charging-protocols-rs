@@ -6,9 +6,10 @@ mod timing;
 fn sink_status_transmit_fields_are_truthful_and_reserved_bits_are_zero() {
     let dc = [0, 2, 0, 0, 0, 0, 0];
     assert!(sink_status_valid(dc));
+    assert!(sink_status_valid([0, 0x20, 0, 0, 0, 0, 0]), "VCONN Powered");
     for (index, mask) in [
         (1, 1),
-        (1, 0x20),
+        (1, 0x40),
         (2, 1),
         (3, 1),
         (3, 0x20),

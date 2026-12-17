@@ -51,7 +51,7 @@ fn active_v13_requires_second_vdo_and_decodes_epr_bit() {
 }
 
 #[test]
-fn deprecated_active_versions_are_not_decoded_as_v13() {
+fn svdm21_does_not_borrow_deprecated_svdm20_layouts() {
     for version in [0, 1, 2, 4, 7] {
         let mut objects = passive();
         objects[1] = 4 << 27;
@@ -65,6 +65,35 @@ fn deprecated_active_versions_are_not_decoded_as_v13() {
             (None, None, None)
         );
         assert_eq!(id.raw, objects);
+    }
+}
+
+#[test]
+fn svdm20_legacy_active_layouts_never_invent_epr_or_current() {
+    let mut objects = passive().to_vec();
+    objects[0] = 0xff00_a041;
+    objects[1] = 4 << 27;
+    objects[4] |= 1 << 4;
+    let Response::Identity(id) = decode_pd3(&objects).unwrap() else {
+        panic!()
+    };
+    assert_eq!(id.layout, Layout::ActiveV10);
+    assert_eq!(
+        (id.current_ma, id.maximum_voltage_mv, id.epr_capable),
+        (Some(5000), Some(50000), None)
+    );
+    objects.push(0);
+    for version in [1, 2] {
+        objects[4] = (objects[4] & !(7 << 21)) | (version << 21);
+        assert_eq!(decode_pd3(&objects[..5]), Err(Error::Length));
+        let Response::Identity(id) = decode_pd3(&objects).unwrap() else {
+            panic!()
+        };
+        assert_eq!(id.layout, Layout::ActiveV12);
+        assert_eq!(
+            (id.current_ma, id.maximum_voltage_mv, id.epr_capable),
+            (None, Some(50000), None)
+        );
     }
 }
 
@@ -97,7 +126,7 @@ fn malformed_headers_lengths_and_non_cables_are_rejected() {
 }
 
 #[test]
-fn receiver_defaults_and_ignored_fields_follow_v12() {
+fn invalid_svdm_major_defaults_to_2x_without_changing_raw_header() {
     for major in [1, 2, 3] {
         let mut objects = passive();
         objects[0] = 0xff008041 | (major << 13) | (1 << 11) | 0x720;
@@ -159,10 +188,10 @@ fn pd2_directionality_never_becomes_voltage_or_epr() {
     let Response::Identity(id) = decode_pd3(&objects).unwrap() else {
         panic!()
     };
-    assert_eq!(id.layout, Layout::Unknown);
+    assert_eq!(id.layout, Layout::Svdm10);
     assert_eq!(
         (id.current_ma, id.maximum_voltage_mv, id.epr_capable),
-        (None, None, None)
+        (Some(5000), Some(20000), None)
     );
     objects[0] = ACK;
     assert_eq!(decode_pd2(&objects), Err(Error::UnsupportedVersion));

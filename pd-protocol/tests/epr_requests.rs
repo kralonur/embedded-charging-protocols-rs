@@ -28,6 +28,7 @@ impl Limits for Bounded {
     const FIXED_TARGETS: &'static [u16] = &[5_000, 9_000, 12_000, 15_000, 20_000, 28_000];
     const PPS_REFRESH_MS: u64 = 4_000;
     const EPR: bool = true;
+    const SPR_AVS: bool = true;
 }
 fn fixed(mv: u32) -> u32 {
     (mv / 50) << 10 | 500
@@ -90,6 +91,29 @@ fn fixed_28v_requires_exact_pdo_copy_and_never_selects_36_or_48v() {
     }
 }
 #[test]
+fn epr_at_100_w_uses_the_spr_prefix_only() {
+    // Table 3.6: a Port Maximum PDP of exactly 100 W permits no EPR PDOs.
+    let mut objects = [0; EPR_OBJECTS];
+    objects[..4].copy_from_slice(&[
+        fixed(5_000) | 1 << 23,
+        fixed(9_000),
+        fixed(15_000),
+        fixed(20_000),
+    ]);
+    let full_power = target(20_000, 5_000, Supply::Fixed);
+    let bytes = wire(pd_spr::request_epr::<Bounded>(&caps(objects), full_power).unwrap());
+    assert_eq!(
+        u32::from_le_bytes(bytes[2..6].try_into().unwrap()) & 0x3ff,
+        500
+    );
+    assert!(pd_spr::review_epr_request::<Bounded>(
+        objects, &bytes, full_power
+    ));
+    assert!(
+        pd_spr::request_epr::<Bounded>(&caps(objects), target(28_000, 100, Supply::Fixed)).is_err()
+    );
+}
+#[test]
 fn avs_is_bounded_by_voltage_power_current_and_step() {
     let objects = objects();
     let ma = pd_spr::epr_avs_target_ma::<Bounded>(objects[10], 30_000).unwrap();
@@ -115,6 +139,9 @@ fn avs_is_bounded_by_voltage_power_current_and_step() {
 fn advertisement_is_zero_padded_and_does_not_claim_overvoltage() {
     let (objects, count) = pd_spr::epr_sink_capabilities::<Bounded>().unwrap();
     assert_eq!(count, 9);
+    // Five fixed supplies and PPS, no deprecated SPR AVS Sink APDO.
+    assert_eq!(objects[5] >> 28, 0b1100);
+    assert_eq!(objects[6], 0);
     assert_eq!(objects[7], fixed(28_000));
     assert_eq!((objects[8] >> 17 & 0x1ff) * 100, 30_000);
     // Sink Fixed PDO bits 22..20 are reserved, not EPR capability.

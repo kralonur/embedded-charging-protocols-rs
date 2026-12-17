@@ -13,8 +13,8 @@
 //!   once per session and again after an Alert with a non-Battery event (7.14.1);
 //! - Get_Battery_Cap -> Battery_Capabilities and Get_Battery_Status ->
 //!   Battery_Status (sections 6.5.4..6.5.6, 6.4.4, 7.20, 7.21, PE_Get_Battery_Cap
-//!   9.2.12.1.1, PE_Get_Battery_Status 9.2.13.1.1), once per session for the
-//!   first Battery the SCEDB reports.
+//!   9.2.12.1.1, PE_Get_Battery_Status 9.2.13.1.1), for the first Battery
+//!   the SCEDB reports. Alerts can refresh earlier answers (Table 7.9).
 //!
 //! Explicit port scans additionally ask Get_Sink_Cap and SOP Discover Identity
 //! without changing power role. This profile uses PD3 for every query. Extended
@@ -23,7 +23,7 @@
 use crate::pd_constants::SPR_MAX_W;
 pub use usbpd::sink::device_policy_manager::PartnerQuery;
 
-// SCEDB field units and limits from Table 6.50, not caller ratings.
+// SCEDB field units and limits from Table 6.59, not caller ratings.
 const PEAK_OVERLOAD_MAX: u16 = 25;
 const PEAK_OVERLOAD_STEP_PERCENT: u16 = 10;
 const PEAK_PERIOD_STEP_MS: u16 = 20;
@@ -33,17 +33,17 @@ const LOAD_STEP_HIGH_MA_PER_US: u16 = 500;
 const IOC_NORMAL_PERCENT: u8 = 25;
 const IOC_HIGH_PERCENT: u8 = 90;
 const MAX_BATTERIES_PER_KIND: u8 = 4;
-// EPR maximum PDP in watts (section 3.4.2).
+// EPR maximum PDP in watts (section 3.2.5.3).
 const EPR_MAX_W: u8 = 240;
 // Battery references: fixed Batteries 0..3, hot swappable Battery Slots 4..7
-// (Tables 6.53, 6.54).
+// (Tables 6.62, 6.63).
 const FIRST_FIXED_BATTERY: u8 = 0;
 const FIRST_HOT_SWAP_BATTERY: u8 = 4;
 const LAST_BATTERY_REF: u8 = 7;
-// Battery capacity field values (Tables 6.24, 6.55): 0 no Battery, FFFFh unknown.
+// Battery capacity field values (Tables 6.24, 6.64): 0 no Battery, FFFFh unknown.
 const BATTERY_NOT_PRESENT: u16 = 0;
 const BATTERY_CAPACITY_UNKNOWN: u16 = 0xffff;
-// Battery Capability Data Block length in bytes (Table 6.55).
+// Battery Capability Data Block length in bytes (Table 6.64).
 const BCDB_LEN: usize = 9;
 
 /// The order in which a session asks, once each. Get_Status is asked again
@@ -93,7 +93,7 @@ impl<T> Answer<T> {
     }
 }
 
-/// Source Capabilities Extended Data Block (SCEDB, Table 6.50).
+/// Source Capabilities Extended Data Block (SCEDB, Table 6.59).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SourceExtended {
     pub vid: u16,
@@ -135,7 +135,7 @@ pub struct SourceExtended {
     pub epr_pdp_w: Option<u8>,
 }
 
-/// One Peak Current field (Table 6.50, bytes 15..14 and so on).
+/// One Peak Current field (Table 6.59, bytes 15..14 and so on).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PeakCurrent {
     /// Percent overload, 10 % steps (26..31 are Invalid and read as 25: 250 %).
@@ -215,7 +215,7 @@ impl SourceExtended {
 
 impl SourceExtended {
     /// The Battery reference to ask about: the first fixed Battery, else the
-    /// first hot swappable Battery Slot (Tables 6.50, 6.53); `None` without one.
+    /// first hot swappable Battery Slot (Tables 6.59, 6.62); `None` without one.
     pub const fn first_battery(&self) -> Option<u8> {
         if self.fixed_batteries > 0 {
             Some(FIRST_FIXED_BATTERY)
@@ -227,7 +227,7 @@ impl SourceExtended {
     }
 }
 
-/// A Battery capacity or charge in 0.1 Wh (Tables 6.24, 6.55).
+/// A Battery capacity or charge in 0.1 Wh (Tables 6.24, 6.64).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Capacity {
     DeciWattHours(u16),
@@ -243,7 +243,7 @@ impl Capacity {
     }
 }
 
-/// Battery Capability Data Block (BCDB, Table 6.55).
+/// Battery Capability Data Block (BCDB, Table 6.64).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BatteryCapabilities {
     pub vid: u16,
@@ -310,7 +310,7 @@ impl BatteryStatus {
 }
 
 /// Revision Message Data Object (RMDO, Table 6.31): Revision and Version of the
-/// highest PD specification the Source supports, e.g. 3.1 and 1.8.
+/// highest PD specification the Source supports, e.g. 3.3 and 1.0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Revision {
     pub major: u8,
@@ -330,7 +330,7 @@ impl Revision {
     }
 }
 
-/// Manufacturer_Info Data Block (Table 6.57).
+/// Manufacturer_Info Data Block (Table 6.66).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ManufacturerInfo {
     pub vid: u16,
@@ -363,7 +363,7 @@ impl ManufacturerInfo {
     }
 }
 
-/// Source_Info (Tables 6.29, 6.30). SIDO2 exists from R3.2 V1.2.
+/// Source_Info (Tables 6.29, 6.30). Older Sources may omit SIDO2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SourceInfo {
     /// Port Type: Guaranteed Capability (true) or Managed Capability (false).
@@ -410,7 +410,7 @@ impl SourceInfo {
     }
 }
 
-/// SOP Status Data Block (Table 6.51). Bytes 5 and 6 came with later
+/// SOP Status Data Block (Table 6.60). Bytes 5 and 6 came with later
 /// revisions; a shorter block leaves them `None` (section 6.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Status {
@@ -421,6 +421,8 @@ pub struct Status {
     /// Present Input bits 3, 4: internal power from a Battery, from a non-Battery source.
     pub battery_powered: bool,
     pub non_battery_powered: bool,
+    /// Present Input bit 5: powered by VCONN (Table 6.60).
+    pub vconn_powered: bool,
     /// Event Flags: OCP, OTP, OVP, and PPS Current Limit mode (CV when false).
     pub ocp: bool,
     pub otp: bool,
@@ -446,6 +448,7 @@ impl Status {
             external_power: if external == 2 { 0 } else { external },
             battery_powered: block[1] & 0x08 != 0,
             non_battery_powered: block[1] & 0x10 != 0,
+            vconn_powered: block[1] & 0x20 != 0,
             ocp: block[3] & 0x02 != 0,
             otp: block[3] & 0x04 != 0,
             ovp: block[3] & 0x08 != 0,
@@ -629,7 +632,7 @@ pub const fn is_port_query(query: PartnerQuery) -> bool {
     )
 }
 
-/// The response window from the request's GoodCRC, in milliseconds (Table 7.9).
+/// The response window from the request's GoodCRC, in milliseconds (Table 7.10).
 pub const fn query_response_ms(query: PartnerQuery) -> u64 {
     if matches!(query, PartnerQuery::DiscoverIdentity) {
         usbpd_traits::VDM_RESPONSE_MS
@@ -638,12 +641,12 @@ pub const fn query_response_ms(query: PartnerQuery) -> u64 {
     }
 }
 /// Get_Manufacturer_Info: Extended, one Data Object, PD3, Sink/UFP, type
-/// 00110b; then Chunked Chunk 0 of 2 bytes, Target 0 (Port), Ref 0 (Table 6.56).
+/// 00110b; then Chunked Chunk 0 of 2 bytes, Target 0 (Port), Ref 0 (Table 6.65).
 pub const GET_MANUFACTURER_INFO_HEADER: u16 = 0x9086;
 pub const GET_MANUFACTURER_INFO_BODY: [u8; 4] = [0x02, 0x80, 0, 0];
 /// Get_Battery_Cap and Get_Battery_Status: Extended, one Data Object, PD3,
 /// Sink/UFP, type 00011b / 00100b; then Chunked Chunk 0 of 1 byte, the Battery
-/// reference (Tables 6.53, 6.54) and 00h padding.
+/// reference (Tables 6.62, 6.63) and 00h padding.
 pub const GET_BATTERY_CAP_HEADER: u16 = 0x9083;
 pub const GET_BATTERY_STATUS_HEADER: u16 = 0x9084;
 const GET_BATTERY_EXTENDED_HEADER: [u8; 2] = [0x01, 0x80];
@@ -700,14 +703,14 @@ pub enum Reply {
 
 /// Classify `frame` (Message Header and payload, no CRC) while `query` awaits
 /// its answer. The answers are PD3 only and fit one Chunk: Chunked, Chunk 0,
-/// no Chunk request, the Data Objects the Data Size needs (Table 6.48;
+/// no Chunk request, the Data Objects the Data Size needs (Table 6.57;
 /// Extended Header bit 9 is Reserved and ignored; the 00h padding is not
 /// checked, the Data Size defines the content). SCEDB 24..26 bytes (section
-/// 6.5, Table 6.48 Data Size), Manufacturer_Info 4..26 bytes (Table 6.57),
-/// Status 5..26 bytes (Table 6.51 and section 6.5), Revision exactly one RMDO
-/// (section 6.4.11), Source_Info one or more SIDOs (SIDO2 since R3.2 V1.2;
+/// 6.5, Table 6.57 Data Size), Manufacturer_Info 4..26 bytes (Table 6.66),
+/// Status 5..26 bytes (Table 6.60 and section 6.5), Revision exactly one RMDO
+/// (section 6.4.11), Source_Info one or more SIDOs (section 6.4.10;
 /// objects past it are Ignored like the bytes of section 6.5), Battery_Capabilities
-/// 9..26 bytes (Table 6.55), Battery_Status exactly one BSDO (section 6.4.4).
+/// 9..26 bytes (Table 6.64), Battery_Status exactly one BSDO (section 6.4.4).
 pub fn query_answer(query: PartnerQuery, frame: &[u8]) -> Reply {
     let [low, high, ..] = *frame else {
         return Reply::Other;
@@ -728,11 +731,11 @@ pub fn query_answer(query: PartnerQuery, frame: &[u8]) -> Reply {
         PartnerQuery::SourceCapabilitiesExtended => (true, 1, 24..=26),
         PartnerQuery::ManufacturerInfo => (true, 7, 4..=26),
         PartnerQuery::Status => (true, 2, 5..=26),
-        // With no Data Object these headers are Wait and VCONN_Swap (Table 6.5).
+        // With no Data Object these headers are Wait and VCONN_Swap (Table 6.4).
         PartnerQuery::Revision => (false, 12, 1..=1),
         PartnerQuery::SourceInfo => (false, 11, 1..=7),
         PartnerQuery::BatteryCapabilities(_) => (true, 5, BCDB_LEN as u16..=26),
-        // With no Data Object this header is Ping (Table 6.5).
+        // With no Data Object this header is Ping (Table 6.4).
         PartnerQuery::BatteryStatus(_) => (false, 5, 1..=1),
     };
     if header & 0x801f != (u16::from(extended) << 15) | kind || (!extended && objects == 0) {
@@ -1003,6 +1006,8 @@ mod tests {
         assert!(SourceInfo::decode(&[0; 5]).is_none());
         let status = Status::decode(&[40, 0xff, 0, 0xff, 0xff, 0xff, 0xff]).unwrap();
         assert_eq!(status.internal_temp, 40);
+        assert!(status.vconn_powered);
+        assert!(!Status::decode(&[40, 0xdf, 0, 0, 0]).unwrap().vconn_powered);
         assert_eq!(
             (
                 status.external_power,

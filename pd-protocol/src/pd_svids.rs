@@ -1,5 +1,5 @@
 //! Complete 16-bit SVID set. Zero is a terminator, not a supported SVID.
-//! PD R3.2 V1.2 §§6.4.12.4, 8.6.2. No heap and no per-SVID mode array.
+//! PD R3.3 V1.0 §§6.4.12.4, 8.6.2. No heap and no per-SVID mode array.
 use crate::pd_cable_modes::{Status, response};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
