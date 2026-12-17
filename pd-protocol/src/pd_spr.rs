@@ -18,7 +18,8 @@ use usbpd::protocol_layer::message::{
 };
 use usbpd::sink::{
     device_policy_manager::{
-        DevicePolicyManager, Event, PartnerQuery, PpsStatusOutcome, QueryOutcome,
+        DevicePolicyManager, DrpDevicePolicyManager, EprDevicePolicyManager, Event, Info,
+        PartnerQuery, PpsStatusOutcome, QueryOutcome, SinkDpm,
     },
     policy_engine::Sink,
 };
@@ -1157,6 +1158,14 @@ pub struct Selection<L: Limits> {
     waker: RefCell<Option<Waker>>,
 }
 impl<L: Limits> Selection<L> {
+    fn record_epr_offer(&self, capabilities: &source_capabilities::SourceCapabilities) {
+        let mut objects = [0; EPR_OBJECTS];
+        for (object, pdo) in objects.iter_mut().zip(capabilities.pdos()) {
+            *object = pdo.to_raw();
+        }
+        self.epr_offer.set(EprOffer::Received(objects));
+    }
+
     pub const fn new() -> Self {
         Self {
             limits: PhantomData,
@@ -1947,7 +1956,7 @@ impl<L: Limits> Trial<L> {
             }
             match result {
                 Poll::Ready(Err(error)) => Poll::Ready(Err(Error::Engine(error))),
-                Poll::Ready(Ok(())) => Poll::Ready(Err(Error::Stopped)),
+                Poll::Ready(Ok(_)) => Poll::Ready(Err(Error::Stopped)),
                 Poll::Pending => Poll::Pending,
             }
         })
@@ -2049,7 +2058,7 @@ impl<L: Limits> Trial<L> {
             }
             match result {
                 Poll::Ready(Err(error)) => Poll::Ready(Err(Error::Engine(error))),
-                Poll::Ready(Ok(())) => Poll::Ready(Err(Error::Stopped)),
+                Poll::Ready(Ok(_)) => Poll::Ready(Err(Error::Stopped)),
                 Poll::Pending => Poll::Pending,
             }
         })
@@ -2155,11 +2164,7 @@ impl<L: Limits> DevicePolicyManager for Policy<'_, '_, L> {
             if let Some(target) = selection.epr_target.take() {
                 selection.target.set(target);
             }
-            let mut objects = [0; EPR_OBJECTS];
-            for (object, pdo) in objects.iter_mut().zip(capabilities.pdos()) {
-                *object = pdo.to_raw();
-            }
-            selection.epr_offer.set(EprOffer::Received(objects));
+            selection.record_epr_offer(capabilities);
         }
         let target = selection.map_or(
             Target::fixed(L::TARGET_MV as u16, L::REQUEST_MA as u16),
@@ -2407,19 +2412,21 @@ impl<L: Limits> DevicePolicyManager for Policy<'_, '_, L> {
 
     // PE_SNK_Get_Source_Cap exit with EPR_Source_Capabilities, in SPR Mode:
     // informational only, no EPR_Request (section 6.5.14.1).
-    async fn inform(&mut self, capabilities: &source_capabilities::SourceCapabilities) {
-        let mut state = self.shared.borrow_mut();
-        if !core::mem::take(&mut state.epr_pending) {
-            return;
-        }
-        state.epr_chunk = 0;
-        if let Some(selection) = state.selection {
-            let mut objects = [0; EPR_OBJECTS];
-            for (object, pdo) in objects.iter_mut().zip(capabilities.pdos()) {
-                *object = pdo.to_raw();
+    fn inform(
+        &mut self,
+        capabilities: &source_capabilities::SourceCapabilities,
+        info: Info,
+    ) -> impl Future<Output = ()> {
+        if matches!(info, Info::None) {
+            let mut state = self.shared.borrow_mut();
+            if core::mem::take(&mut state.epr_pending) {
+                state.epr_chunk = 0;
+                if let Some(selection) = state.selection {
+                    selection.record_epr_offer(capabilities);
+                }
             }
-            selection.epr_offer.set(EprOffer::Received(objects));
         }
+        core::future::ready(())
     }
 
     async fn get_event(&mut self, capabilities: &source_capabilities::SourceCapabilities) -> Event {
@@ -2584,6 +2591,37 @@ impl<L: Limits> DevicePolicyManager for Policy<'_, '_, L> {
         .await
     }
 
+    async fn cable_report(&mut self, report: usbpd_traits::CableReport) {
+        if let Some(selection) = self.shared.borrow().selection {
+            selection.cable_result.set(Some(report));
+            selection.cable_active.set(false);
+            selection.cable_mode.set(None);
+        }
+    }
+
+    fn sink_capabilities(&self) -> sink_capabilities::SinkCapabilities {
+        use sink_capabilities::{FixedSupply, SinkPowerDataObject, SprPps};
+        let pd3 = self.shared.borrow().partner_revision == 2;
+        let mut caps = sink_capabilities::SinkCapabilities::default();
+        // Invalid limits leave the reply empty, which the transmit gate refuses.
+        if let Some((objects, count)) = self::sink_capabilities::<L>(pd3) {
+            for &raw in &objects[..count] {
+                let pdo = if raw >> 30 == 0b11 {
+                    SinkPowerDataObject::Pps(SprPps(raw))
+                } else {
+                    SinkPowerDataObject::FixedSupply(FixedSupply(raw))
+                };
+                caps.0.push(pdo).ok();
+            }
+        }
+        caps
+    }
+}
+
+impl<L: Limits> DrpDevicePolicyManager for Policy<'_, '_, L> {}
+impl<L: Limits> SinkDpm for Policy<'_, '_, L> {}
+
+impl<L: Limits> EprDevicePolicyManager for Policy<'_, '_, L> {
     async fn epr_mode_changed(&mut self, active: bool) {
         let mut state = self.shared.borrow_mut();
         state.epr_active = active;
@@ -2637,32 +2675,6 @@ impl<L: Limits> DevicePolicyManager for Policy<'_, '_, L> {
                     0xd000_0000 => SinkPowerDataObject::EprAvs(raw),
                     0xc000_0000 | 0xe000_0000 => SinkPowerDataObject::Pps(SprPps(raw)),
                     _ => SinkPowerDataObject::FixedSupply(FixedSupply(raw)),
-                };
-                caps.0.push(pdo).ok();
-            }
-        }
-        caps
-    }
-
-    async fn cable_report(&mut self, report: usbpd_traits::CableReport) {
-        if let Some(selection) = self.shared.borrow().selection {
-            selection.cable_result.set(Some(report));
-            selection.cable_active.set(false);
-            selection.cable_mode.set(None);
-        }
-    }
-
-    fn sink_capabilities(&self) -> sink_capabilities::SinkCapabilities {
-        use sink_capabilities::{FixedSupply, SinkPowerDataObject, SprPps};
-        let pd3 = self.shared.borrow().partner_revision == 2;
-        let mut caps = sink_capabilities::SinkCapabilities::default();
-        // Invalid limits leave the reply empty, which the transmit gate refuses.
-        if let Some((objects, count)) = self::sink_capabilities::<L>(pd3) {
-            for &raw in &objects[..count] {
-                let pdo = if raw >> 30 == 0b11 {
-                    SinkPowerDataObject::Pps(SprPps(raw))
-                } else {
-                    SinkPowerDataObject::FixedSupply(FixedSupply(raw))
                 };
                 caps.0.push(pdo).ok();
             }
