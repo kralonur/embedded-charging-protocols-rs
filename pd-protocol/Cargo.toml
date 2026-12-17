@@ -6,5 +6,5 @@ description = "Allocation-free USB PD negotiation and cable inspection with call
 license = "MIT OR Apache-2.0"
 
 [dependencies]
-usbpd.workspace = true
+usbpd = { workspace = true, default-features = false, features = ["epr"] }
 usbpd-traits.workspace = true

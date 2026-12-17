@@ -3,16 +3,21 @@
 ## Selected revision
 
 - Repository: <https://github.com/kralonur/usbpd>
-- Branch at selection: `feat/partner-port-scan`
-- Full revision: `16b13a23dafad6c5dd0c18801ee978b785730f83`
+- Branch at selection: `main`
+- Full revision: `714d82a71269d744ab0dba531b58970cb118a7fb`
+- Previous pin: `7691208b68055c378230a7a231131a1709a0e2f8`
 - Partner-discovery review baseline: `99bf0229450fa807e225c9b2f6b85f655c2842f4`
 - EPR review baseline: `9c1325e1ecf6be5f5f53be656ae3658dd7131101`
 - Fork baseline examined: `72008c424eeebd0ea271eb5794ff000b3832a134`
-- Packages: `usbpd` and `usbpd-traits`, both version `2.0.0`.
+- Packages: `usbpd` 3.1.0 and `usbpd-traits` 2.1.0.
 - Toolchain: current stable Rust.
 
-The EPR revision was committed and reviewed locally against USB PD 3.2 v1.1.
-It must be published before another machine can fetch this pin from GitHub.
+The wrapper enables `epr` without the default `sink-role-swap` feature. It
+implements the split policy traits but does not authorize role swaps. Only
+`Info::None` delivers an informational capability response; a timeout or
+Not_Supported must not be recorded as a new offer. A successful engine exit
+signals a role handoff, so this fixed-role wrapper treats it as stopped.
+
 Selection is immutable: direct workspace Git dependencies pin both crates to this revision,
 and the lockfile records their Git source. `cargo tree -i usbpd-traits` confirms
 one shared trait identity for the library and engine. No local fork checkout,
@@ -67,7 +72,7 @@ need no patches in their own workspace.
 
 ## Partner-discovery changes and checks
 
-The selected revision adds PD3 sink-initiated SPR Sink_Capabilities and SOP
+The partner-discovery revision added PD3 sink-initiated SPR Sink_Capabilities and SOP
 Discover Identity queries. Responses retain all seven possible message objects;
 identity ACK requires the three mandatory VDOs after the VDM header, while NAK
 and BUSY must contain no further VDOs. Unknown sink APDO subtypes remain raw.
