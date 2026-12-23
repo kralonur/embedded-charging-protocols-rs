@@ -21,11 +21,14 @@ const VDAT_REF_MAX_MV: u16 = 400;
 const VSEL_REF_MIN_MV: u16 = 1_800;
 const VSEL_REF_MAX_MV: u16 = 2_200;
 
-/// D+ High Glitch Filter Time TGLITCH(BC)DONE range, in ms (CHY100): the
+/// D+ High Glitch Filter Time TGLITCH(BC)DONE minimum, in ms (CHY100): the
 /// charger enters Quick Charge 2.0 once D+ stays between VDAT(REF) and
 /// VSEL(REF) this long.
 const ENTRY_MIN_MS: u64 = 1_000;
-const ENTRY_MAX_MS: u64 = 1_500;
+/// How long to wait for the entry, in ms. Implementation choice: twice the
+/// filter's 1.5 s maximum (CHY100), for chargers that start it late or
+/// filter longer.
+const ENTRY_TIMEOUT_MS: u64 = 3_000;
 /// After entry, D− must stay low this long, in ms, before the charger takes
 /// requests (CHY100 "Quick Charge 2.0 Interface").
 const DM_LOW_MS: u64 = 1;
@@ -150,7 +153,7 @@ impl Handshake {
             }
         } else {
             self.low_since_ms = None;
-            if elapsed > ENTRY_MAX_MS {
+            if elapsed > ENTRY_TIMEOUT_MS {
                 return Progress::Failed(Failure::NoEntry);
             }
         }
