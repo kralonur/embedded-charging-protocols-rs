@@ -7,8 +7,17 @@
 //! request) and unchunked payloads up to 26 bytes, so policy can answer them;
 //! it never assembles Chunks. CRC covers header + data.
 
-use crate::pd_constants::*;
-use usbpd::protocol_layer::message::header::{ControlMessageType, DataMessageType};
+use pd_message::{
+    HEADER_LEN, Header, MAX_DATA_OBJECTS, MAX_EXTENDED_MSG_CHUNK_LEN, MAX_EXTENDED_MSG_LEN,
+    Message, MessageType, OBJECT_LEN, ParseError, SpecRevision,
+    extended::{EXTENDED_HEADER_LEN, ExtendedHeader},
+    header::{ControlType, DataType},
+    pdo::SourcePdo,
+};
+
+const CRC_LEN: usize = 4;
+// Reflected IEEE CRC-32 polynomial used by PD packets (section 5.3.1.1.4).
+const CRC32_POLYNOMIAL: u32 = 0xedb8_8320;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sop {
@@ -50,81 +59,67 @@ const CABLE_EXTENDED: ExtendedRx = ExtendedRx {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Frame<'a> {
     sop: Sop,
-    header: u16,
-    data: &'a [u8],
+    header: Header,
+    /// Header and data, without CRC.
+    bytes: &'a [u8],
 }
 
-impl Frame<'_> {
+impl<'a> Frame<'a> {
     pub fn sop(&self) -> Sop {
         self.sop
     }
     pub fn header(&self) -> u16 {
-        self.header
+        self.header.0
     }
-    pub fn data(&self) -> &[u8] {
-        self.data
+    pub fn data(&self) -> &'a [u8] {
+        &self.bytes[HEADER_LEN..]
     }
 
     /// Only complete chunk 0 (or unchunked) data up to 26 bytes is supported.
     /// Larger/chunk-request messages fail closed, never silently truncate.
-    pub fn extended_data(&self) -> Result<&[u8], Error> {
-        if !matches!(self.sop, Sop::Partner | Sop::Cable | Sop::CableDoublePrime)
-            || self.header & HEADER_EXTENDED == 0
-            || self.data.len() < EXTENDED_HEADER_BYTES
-        {
+    pub fn extended_data(&self) -> Result<&'a [u8], Error> {
+        let addressed = matches!(self.sop, Sop::Partner | Sop::Cable | Sop::CableDoublePrime);
+        let Some((header, data)) = self.data().split_first_chunk::<EXTENDED_HEADER_LEN>() else {
             return Err(Error::InvalidExtended);
-        }
-        let header = u16::from_le_bytes([self.data[0], self.data[1]]);
-        let size = (header & EXTENDED_SIZE_MASK) as usize;
-        let expected = if header & EXTENDED_CHUNKED != 0 {
-            (size + EXTENDED_HEADER_BYTES).div_ceil(OBJECT_BYTES) * OBJECT_BYTES
-        } else {
-            size + EXTENDED_HEADER_BYTES
         };
-        if header & EXTENDED_INCOMPLETE_MASK != 0
-            || size > MAX_CHUNK_BYTES as usize
-            || expected != self.data.len()
+        let header = ExtendedHeader::from_bytes(*header);
+        let size = header.data_size();
+        let expected = if header.chunked() {
+            (EXTENDED_HEADER_LEN + size).next_multiple_of(OBJECT_LEN) - EXTENDED_HEADER_LEN
+        } else {
+            size
+        };
+        if !addressed
+            || !self.header.extended()
+            || !is_single_chunk(header)
+            || expected != data.len()
         {
             return Err(Error::InvalidExtended);
         }
-        Ok(&self.data[EXTENDED_HEADER_BYTES..EXTENDED_HEADER_BYTES + size])
+        Ok(&data[..size])
     }
 
-    /// Upstream USB-PD message/PDO parsing after our framing/length/CRC boundary.
-    /// Pure parsing only: no PHY, GoodCRC, policy engine or voltage request.
-    /// SOP/source identity must still be checked separately by the caller.
-    pub fn message(
-        &self,
-    ) -> Result<usbpd::protocol_layer::message::Message, usbpd::protocol_layer::message::ParseError>
-    {
-        let mut wire = [0; MAX_MESSAGE_BYTES];
-        let header = if self.header & HEADER_KIND_COUNT_MASK == ControlMessageType::GoodCRC as u16 {
-            (self.header & !HEADER_REVISION_MASK) | HEADER_PD2_REVISION // GoodCRC revision is ignored.
-        } else if self.header & HEADER_REVISION_MASK == 0 {
-            self.header | HEADER_PD2_REVISION
-        } else {
-            self.header
-        };
-        wire[..HEADER_BYTES].copy_from_slice(&header.to_le_bytes());
-        wire[HEADER_BYTES..HEADER_BYTES + self.data.len()].copy_from_slice(self.data);
-        usbpd::protocol_layer::message::Message::from_bytes(&wire[..HEADER_BYTES + self.data.len()])
+    /// The typed message. The source's identity must still be checked by the caller.
+    pub fn message(&self) -> Result<Message<'a>, ParseError> {
+        Message::parse(self.bytes)
     }
 
     /// Raw advertised PDOs, little-endian. No selection, requests or unit guesses.
     /// Ordinary partner Source_Capabilities only, never cable/control messages.
-    pub fn source_capabilities(&self) -> Result<impl ExactSizeIterator<Item = u32> + '_, Error> {
+    pub fn source_capabilities(
+        &self,
+    ) -> Result<impl ExactSizeIterator<Item = u32> + use<'a>, Error> {
         if self.sop != Sop::Partner
-            || self.header & HEADER_TYPE_MASK != DataMessageType::SourceCapabilities as u16
-            || self.data.is_empty()
+            || self.header.message_type() != MessageType::Data(DataType::SourceCapabilities)
         {
             return Err(Error::NotSourceCapabilities);
         }
-        Ok(self
-            .data
-            .as_chunks::<OBJECT_BYTES>()
-            .0
-            .iter()
-            .map(|b| u32::from_le_bytes(*b)))
+        let objects = self.data().as_chunks::<OBJECT_LEN>().0;
+        Ok(objects.iter().map(|b| u32::from_le_bytes(*b)))
+    }
+
+    pub fn advertisements(&self) -> Result<Advertisements, Error> {
+        self.source_capabilities().map(Advertisements::new)
     }
 }
 
@@ -132,48 +127,33 @@ impl Frame<'_> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdvertisedPdo {
     pub raw: u32,
-    pub fixed: Option<(u16, u16)>, // upstream fixed PDO voltage mV / current mA
+    /// Voltage in mV and current in mA of a Fixed Supply.
+    pub fixed: Option<(u16, u16)>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Advertisements {
-    pub objects: [AdvertisedPdo; MAX_OBJECTS],
+    pub objects: [AdvertisedPdo; MAX_DATA_OBJECTS],
     pub count: u8,
 }
-#[derive(Debug, PartialEq, Eq)]
-pub enum AdvertisementError {
-    NotSourceCapabilities,
-    Parse(usbpd::protocol_layer::message::ParseError),
-}
-impl Frame<'_> {
-    pub fn advertisements(&self) -> Result<Advertisements, AdvertisementError> {
-        use usbpd::protocol_layer::message::{
-            Payload,
-            data::{Data, source_capabilities::PowerDataObject},
-        };
-        let _ = self
-            .source_capabilities()
-            .map_err(|_| AdvertisementError::NotSourceCapabilities)?;
-        let message = self.message().map_err(AdvertisementError::Parse)?;
-        let Some(Payload::Data(Data::SourceCapabilities(capabilities))) = message.payload else {
-            return Err(AdvertisementError::NotSourceCapabilities);
-        };
-        let mut result = Advertisements {
+impl Advertisements {
+    /// Raw PDOs in received order; one message has at most seven.
+    pub fn new(objects: impl IntoIterator<Item = u32>) -> Self {
+        let mut result = Self {
             objects: [AdvertisedPdo {
                 raw: 0,
                 fixed: None,
-            }; MAX_OBJECTS],
-            count: capabilities.pdos().len() as u8,
+            }; MAX_DATA_OBJECTS],
+            count: 0,
         };
-        for (slot, pdo) in result.objects.iter_mut().zip(capabilities.pdos()) {
-            slot.raw = pdo.to_raw();
-            if let PowerDataObject::FixedSupply(fixed) = pdo {
-                slot.fixed = Some((
-                    fixed.raw_voltage() * FIXED_VOLTAGE_UNIT_MV as u16,
-                    fixed.raw_max_current() * FIXED_CURRENT_UNIT_MA as u16,
-                ));
+        for (slot, raw) in result.objects.iter_mut().zip(objects) {
+            slot.raw = raw;
+            if let SourcePdo::Fixed(pdo) = SourcePdo::from_raw(raw) {
+                // Both fields end far below 65.5 V and 65.5 A (Table 6.8).
+                slot.fixed = Some((pdo.voltage().0 as u16, pdo.max_current().0 as u16));
             }
+            result.count += 1;
         }
-        Ok(result)
+        result
     }
 }
 
@@ -204,7 +184,7 @@ pub fn decode_wire_with(
     if bytes.len() < consumed {
         return Err(Error::Truncated);
     }
-    let end = consumed - CRC_BYTES;
+    let end = consumed - CRC_LEN;
     let expected = u32::from_le_bytes([bytes[end], bytes[end + 1], bytes[end + 2], bytes[end + 3]]);
     if crc32(&bytes[..end]) != expected {
         return Err(Error::Crc);
@@ -212,7 +192,7 @@ pub fn decode_wire_with(
     let frame = Frame {
         sop,
         header,
-        data: &bytes[HEADER_BYTES..end],
+        bytes: &bytes[..end],
     };
     frame.validate_extended()?;
     Ok((frame, consumed))
@@ -235,14 +215,14 @@ pub fn decode_verified_message(
         NO_EXTENDED
     };
     let (header, with_crc) = wire_info(sop, bytes, extended)?;
-    let consumed = with_crc - CRC_BYTES;
+    let consumed = with_crc - CRC_LEN;
     if bytes.len() < consumed {
         return Err(Error::Truncated);
     }
     let frame = Frame {
         sop,
         header,
-        data: &bytes[HEADER_BYTES..consumed],
+        bytes: &bytes[..consumed],
     };
     frame.validate_extended()?;
     Ok((frame, consumed))
@@ -256,63 +236,63 @@ pub fn wire_frame_len(sop: Sop, prefix: &[u8], cable: bool, partner: bool) -> Re
     wire_info(sop, prefix, ExtendedRx { cable, partner }).map(|(_, length)| length)
 }
 
-fn wire_info(sop: Sop, bytes: &[u8], extended_rx: ExtendedRx) -> Result<(u16, usize), Error> {
-    if bytes.len() < HEADER_BYTES {
+/// The whole Data Block is in this frame: no later Chunk and no Chunk request.
+fn is_single_chunk(header: ExtendedHeader) -> bool {
+    header.chunk_number() == 0
+        && !header.request_chunk()
+        && header.data_size() <= MAX_EXTENDED_MSG_CHUNK_LEN
+}
+
+fn wire_info(sop: Sop, bytes: &[u8], extended_rx: ExtendedRx) -> Result<(Header, usize), Error> {
+    let Some((header, rest)) = bytes.split_first_chunk::<HEADER_LEN>() else {
         return Err(Error::Truncated);
-    }
-    let header = u16::from_le_bytes([bytes[0], bytes[1]]);
+    };
+    let header = Header::from_bytes(*header);
     let allowed = match sop {
         Sop::Cable | Sop::CableDoublePrime => extended_rx.cable,
         Sop::Partner => extended_rx.partner,
         _ => false,
     };
-    if header & HEADER_EXTENDED != 0 && !allowed {
+    if header.extended() && !allowed {
         return Err(Error::UnsupportedExtended);
     }
     // PD R3.3 V1.0 §6.1.3: received GoodCRC revision carries no meaning.
-    if header & HEADER_REVISION_MASK == HEADER_REVISION_MASK
-        && header & HEADER_KIND_COUNT_MASK != ControlMessageType::GoodCRC as u16
+    if header.revision().is_none()
+        && header.message_type() != MessageType::Control(ControlType::GoodCrc)
     {
         return Err(Error::ReservedRevision);
     }
-    let count = ((header & HEADER_OBJECT_COUNT_MASK) >> HEADER_OBJECT_COUNT_SHIFT) as usize;
-    let body_len = if header & HEADER_EXTENDED != 0 {
-        if bytes.len() < HEADER_BYTES + EXTENDED_HEADER_BYTES {
+    let objects_len = header.object_count() * OBJECT_LEN;
+    let body_len = if header.extended() {
+        let Some(extended) = rest.first_chunk::<EXTENDED_HEADER_LEN>() else {
             return Err(Error::Truncated);
-        }
-        let extended = u16::from_le_bytes([bytes[2], bytes[3]]);
-        if sop == Sop::Partner && extended & EXTENDED_CHUNKED != 0 {
-            // Table 6.57: a Chunk (or Chunk request) occupies its padded Data
-            // Objects. Data Size is the whole Data Block, at most MaxExtendedMsgLen.
-            if count == 0 || extended & EXTENDED_SIZE_MASK > MAX_EXTENDED_BYTES {
-                return Err(Error::InvalidExtended);
-            }
-            count * OBJECT_BYTES
-        } else if extended & EXTENDED_INCOMPLETE_MASK != 0
-            || extended & EXTENDED_SIZE_MASK > MAX_CHUNK_BYTES
-        {
+        };
+        let extended = ExtendedHeader::from_bytes(*extended);
+        // Table 6.57: a partner's Chunk or Chunk request may belong to a larger
+        // Data Block, of which Data Size is the whole length.
+        let part_of_block = sop == Sop::Partner
+            && extended.chunked()
+            && extended.data_size() <= MAX_EXTENDED_MSG_LEN;
+        if !part_of_block && !is_single_chunk(extended) {
             return Err(Error::InvalidExtended);
-        } else if extended & EXTENDED_CHUNKED != 0 {
-            if count == 0 {
-                return Err(Error::InvalidExtended);
-            }
-            count * OBJECT_BYTES
-        } else {
+        }
+        match (extended.chunked(), objects_len) {
+            (true, 0) => return Err(Error::InvalidExtended),
+            (true, padded) => padded,
             // Table 6.3: NDO is reserved for unchunked messages.
-            EXTENDED_HEADER_BYTES + (extended & EXTENDED_SIZE_MASK) as usize
+            (false, _) => EXTENDED_HEADER_LEN + extended.data_size(),
         }
     } else {
-        count * OBJECT_BYTES
+        objects_len
     };
-    let consumed = HEADER_BYTES + body_len + CRC_BYTES; // Transport prefixes are excluded.
-    Ok((header, consumed))
+    Ok((header, HEADER_LEN + body_len + CRC_LEN)) // Transport prefixes are excluded.
 }
 
 impl Frame<'_> {
     /// Cable frames must be complete single-packet messages. Partner frames were
     /// sized by `wire_info`; their Chunk semantics belong to the policy layer.
     fn validate_extended(&self) -> Result<(), Error> {
-        if self.header & HEADER_EXTENDED != 0 && self.sop != Sop::Partner {
+        if self.header.extended() && self.sop != Sop::Partner {
             self.extended_data()?;
         }
         Ok(())
@@ -322,11 +302,10 @@ impl Frame<'_> {
 /// Table 6.2: received revision code 0 is interpreted as PD2.
 /// GoodCRC ignores revision entirely and must not use this helper.
 pub fn revision(header: u16) -> Result<u8, Error> {
-    match (header & HEADER_REVISION_MASK) >> HEADER_REVISION_SHIFT {
-        0 | 1 => Ok(1),
-        2 => Ok(2),
-        _ => Err(Error::ReservedRevision),
-    }
+    Header(header)
+        .revision()
+        .map(SpecRevision::bits)
+        .ok_or(Error::ReservedRevision)
 }
 
 /// USB PD R3.3 V1.0 §5.3.1.1.4: polynomial 04C11DB7, init FFFFFFFF, LSB-first,
@@ -385,5 +364,40 @@ mod tests {
             ),
             Err(Error::UnsupportedExtended)
         );
+    }
+
+    // The display must show what was sent: fixed values only for fixed supplies,
+    // and nothing at all for other messages.
+    #[test]
+    fn advertisements_come_from_partner_source_capabilities_only() {
+        let wire = |header: u16, objects: [u32; 2]| {
+            let mut bytes = header.to_le_bytes().to_vec();
+            for raw in objects {
+                bytes.extend(raw.to_le_bytes());
+            }
+            bytes.extend(crc32(&bytes).to_le_bytes());
+            bytes
+        };
+        let pdos = [0x0801_912c, 0xc0dc_2164];
+        let bytes = wire(0x21a1, pdos);
+        let (frame, _) = decode_wire(Sop::Partner, &bytes, false).unwrap();
+        let offer = frame.advertisements().unwrap();
+        assert_eq!(offer.count, 2);
+        assert_eq!(offer.objects[0].fixed, Some((5_000, 3_000)));
+        assert_eq!(
+            (offer.objects[1].raw, offer.objects[1].fixed),
+            (pdos[1], None)
+        );
+        assert_eq!(frame.message().unwrap().objects(), pdos);
+        // Sink_Capabilities, and Source_Capabilities_Extended with the same type number.
+        let (sink, extended) = (wire(0x20a4, pdos), wire(0xa1a1, [0x8019, 0]));
+        for (sop, bytes) in [
+            (Sop::Cable, &bytes),
+            (Sop::Partner, &sink),
+            (Sop::Partner, &extended),
+        ] {
+            let (frame, _) = decode_wire_with(sop, bytes, false, true).unwrap();
+            assert_eq!(frame.advertisements(), Err(Error::NotSourceCapabilities));
+        }
     }
 }

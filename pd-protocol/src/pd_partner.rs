@@ -18,7 +18,7 @@
 //!
 //! Explicit port scans additionally ask Get_Sink_Cap and SOP Discover Identity
 //! without changing power role.
-use crate::pd_constants::SPR_MAX_W;
+use pd_message::{MAX_DATA_OBJECTS, OBJECT_LEN, message::Objects, vdm::Identity};
 
 /// One information request to the port partner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +48,8 @@ const LOAD_STEP_HIGH_MA_PER_US: u16 = 500;
 const IOC_NORMAL_PERCENT: u8 = 25;
 const IOC_HIGH_PERCENT: u8 = 90;
 const MAX_BATTERIES_PER_KIND: u8 = 4;
+// SPR maximum PDP in watts (Table 2.4).
+const SPR_MAX_W: u8 = 100;
 // EPR maximum PDP in watts (section 3.2.5.3).
 const EPR_MAX_W: u8 = 240;
 // Battery references: fixed Batteries 0..3, hot swappable Battery Slots 4..7
@@ -221,7 +223,7 @@ impl SourceExtended {
             internal_battery: block[21] & 4 != 0,
             fixed_batteries: count(block[22] & 0xf),
             hot_swap_slots: count(block[22] >> 4),
-            spr_pdp_w: (u32::from(block[23]) <= SPR_MAX_W).then_some(block[23]),
+            spr_pdp_w: (block[23] <= SPR_MAX_W).then_some(block[23]),
             epr_pdp_w: block.get(24).copied().filter(|&w| w <= EPR_MAX_W),
         })
     }
@@ -474,11 +476,24 @@ impl Status {
     }
 }
 
+/// All data objects of one message; `None` for a length that no message has.
+pub fn objects(block: &[u8]) -> Option<Objects> {
+    let (words, []) = block.as_chunks::<OBJECT_LEN>() else {
+        return None;
+    };
+    let mut raw = [0; MAX_DATA_OBJECTS];
+    let used = raw.get_mut(..words.len()).filter(|used| !used.is_empty())?;
+    for (slot, word) in used.iter_mut().zip(words) {
+        *slot = u32::from_le_bytes(*word);
+    }
+    Objects::new(used)
+}
+
 /// Outcomes of one explicitly requested SOP partner scan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PortInfo {
-    pub sink: Answer<crate::pd_port::Objects>,
-    pub identity: Answer<crate::pd_port::Identity>,
+    pub sink: Answer<Objects>,
+    pub identity: Answer<Identity>,
 }
 /// Everything learned from the information requests in one session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -560,12 +575,13 @@ impl PartnerInfo {
     pub fn answer(&mut self, query: PartnerQuery, block: &[u8]) -> bool {
         match query {
             PartnerQuery::SinkCapabilities => self.port.as_mut().is_some_and(|port| {
-                crate::pd_port::Objects::decode(block)
+                objects(block)
                     .map(|objects| port.sink = Answer::Value(objects))
                     .is_some()
             }),
             PartnerQuery::DiscoverIdentity => self.port.as_mut().is_some_and(|port| {
-                crate::pd_port::Identity::decode(block)
+                objects(block)
+                    .and_then(Identity::from_ack)
                     .map(|identity| port.identity = Answer::Value(identity))
                     .is_some()
             }),
@@ -693,6 +709,50 @@ mod tests {
             SourceExtended::decode(&block).unwrap().load_step_ma_per_us,
             150
         );
+    }
+
+    // Only a complete message may become an answer; a cut-off identity must not
+    // be shown with invented objects.
+    #[test]
+    fn port_answers_need_complete_messages() {
+        let mut info = PartnerInfo {
+            port: Some(PortInfo {
+                sink: Answer::Pending,
+                identity: Answer::Pending,
+            }),
+            ..PartnerInfo::PENDING
+        };
+        let bytes = |objects: &[u32]| -> std::vec::Vec<u8> {
+            objects.iter().flat_map(|raw| raw.to_le_bytes()).collect()
+        };
+        let sink = bytes(&[0x3601_912c; 7]);
+        for bad in [&sink[..0], &sink[..27], &[0; 32]] {
+            assert!(!info.answer(PartnerQuery::SinkCapabilities, bad));
+        }
+        assert!(info.answer(PartnerQuery::SinkCapabilities, &sink));
+        let ack = [0xff00_a041, 0xd040_04e8, 0, 0x6860_0000];
+        for bad in [
+            &ack[..3],
+            &[0xff00_a081],
+            &[0xff00_a042, ack[1], ack[2], ack[3]],
+        ] {
+            assert!(!info.answer(PartnerQuery::DiscoverIdentity, &bytes(bad)));
+        }
+        assert!(info.answer(PartnerQuery::DiscoverIdentity, &bytes(&ack)));
+        let Some(PortInfo {
+            sink: Answer::Value(sink),
+            identity: Answer::Value(identity),
+        }) = info.port
+        else {
+            panic!("missing answers");
+        };
+        assert_eq!(sink.as_slice(), [0x3601_912c; 7]);
+        assert_eq!(identity.objects(), ack);
+        assert_eq!(
+            (identity.header().vid(), identity.product().pid()),
+            (0x04e8, 0x6860)
+        );
+        assert!(identity.ufp_vdo().is_none() && identity.dfp_vdo().is_none());
     }
 
     #[test]

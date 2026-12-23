@@ -6,4 +6,4 @@ description = "Allocation-free USB PD packet, charger and cable inspection with 
 license = "MIT OR Apache-2.0"
 
 [dependencies]
-usbpd = { workspace = true, default-features = false, features = ["epr"] }
+pd-message.workspace = true

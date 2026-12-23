@@ -114,7 +114,7 @@ request/control errors, and `sniff` provides passive SCP/FCP decoding.
 
 - Current stable Rust toolchain, Rust 2024 edition, Cargo resolver 3.
 - `no_std` across all members, with no heap allocation.
-- `usbpd` is pinned to a Git revision in `Cargo.toml`.
+- `pd-message` from `pd-stack-rs` is pinned to a Git revision in `Cargo.toml`.
 
 ```sh
 cargo fmt --all -- --check
