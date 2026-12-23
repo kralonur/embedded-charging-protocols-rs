@@ -1,0 +1,9 @@
+[package]
+name = "pd-inspect"
+version = "0.1.0"
+edition = "2024"
+description = "Allocation-free USB PD packet, charger and cable inspection with caller-owned transport."
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+pd-message.workspace = true

@@ -1,4 +1,4 @@
-use pd_protocol::{
+use pd_inspect::{
     pd_cable::{CableReport, CableStatus},
     pd_cable_details::{field, field_count},
     pd_cable_modes::{Status, response},
@@ -19,8 +19,6 @@ fn report(active: bool) -> CableReport {
         ],
         count: if active { 7 } else { 5 },
         revision: 2,
-        next_tx_id: 1,
-        last_rx_id: Some(2),
     }
 }
 
@@ -96,7 +94,7 @@ fn active_vdo2_and_unknown_words_are_lossless() {
 
 #[test]
 fn legacy_active_details_do_not_relabel_reserved_bits() {
-    use pd_protocol::pd_cable::second_controller;
+    use pd_inspect::pd_cable::second_controller;
     let mut r = report(true);
     r.objects[0] = 0xff00_8041;
     r.objects[4] |= 8;
@@ -152,13 +150,13 @@ fn extended_packets_reject_chunks_reserved_bits_and_size_mismatches() {
         bytes.extend((!crc).to_le_bytes());
         bytes
     }
-    use pd_protocol::pd_rx::{Sop, decode_wire};
+    use pd_inspect::pd_rx::{Sop, decode_wire};
     for header in [0x8802u16, 0x8402, 0x8003, 0x801b] {
         let mut data = header.to_le_bytes().to_vec();
         data.extend([50, 1]);
         assert_eq!(
             decode_wire(Sop::Cable, &wire(0x9182, &data), true),
-            Err(pd_protocol::pd_rx::Error::InvalidExtended)
+            Err(pd_inspect::pd_rx::Error::InvalidExtended)
         );
     }
     assert!(decode_wire(Sop::Cable, &wire(0x9182, &[2, 0, 50, 1]), true).is_ok());
@@ -240,7 +238,7 @@ fn complete_svid_domain_has_no_24_or_byte_count_limit() {
     assert!(!set.contains(0));
     assert!(set.contains(65535));
     assert!(core::mem::size_of::<Svids>() < 8256);
-    assert!(core::mem::size_of::<pd_protocol::pd_cable_modes::Discovery>() < 192);
+    assert!(core::mem::size_of::<pd_inspect::pd_cable_modes::Discovery>() < 192);
     set.clear();
     assert_eq!(set.count(), 0);
     assert_eq!(set.at(0), None);
@@ -249,7 +247,7 @@ fn complete_svid_domain_has_no_24_or_byte_count_limit() {
 
 #[test]
 fn second_controller_presence_requires_version_defined_bit() {
-    use pd_protocol::pd_cable::second_controller;
+    use pd_inspect::pd_cable::second_controller;
     let mut r = report(true);
     assert_eq!(second_controller(&r), Some(false));
     r.objects[4] |= 8;
@@ -271,7 +269,7 @@ fn second_controller_presence_requires_version_defined_bit() {
 
 #[test]
 fn extended_sop_double_prime_is_opt_in_and_keeps_crc_and_raw_status() {
-    use pd_protocol::pd_rx;
+    use pd_inspect::pd_rx;
     let mut bytes = vec![0x82, 0x93, 3, 0, 50, 1, 0xaa];
     let mut crc = !0u32;
     for &byte in &bytes {

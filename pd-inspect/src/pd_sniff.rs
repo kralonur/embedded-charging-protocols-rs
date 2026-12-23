@@ -3,13 +3,25 @@
 //! acknowledges a message. Codes: USB PD R3.3 V1.0 Tables 6.4 (control), 6.5
 //! (data), 6.56 (extended). Fields: Tables 6.8–6.17 (PDOs), 6.19–6.22 (RDOs).
 
-use crate::pd_constants::*;
-use usbpd::protocol_layer::message::header::ControlMessageType;
+use pd_message::{
+    Header, MessageType, OBJECT_LEN, PowerRole,
+    extended::ExtendedHeader,
+    header::{ControlType, DataType},
+    pdo::SourcePdo,
+    rdo::Rdo,
+    units::{Milliamps, Millivolts, Milliwatts},
+    vdm::VdmHeader,
+};
 
 // Milli-units per base unit (SI prefix), used only for decimal display.
 const MILLI_PER_UNIT: u32 = 1_000;
 // Base of the decimal output representation.
 const DECIMAL_RADIX: u32 = 10;
+// SPR AVS ranges: 9 V up to 15 V, or up to 20 V when the APDO has a 15-20 V
+// current; the 15 V current applies up to 15 V (Tables 4.3, 6.15).
+const SPR_AVS_MIN: Millivolts = Millivolts(9_000);
+const SPR_AVS_15V_MAX: Millivolts = Millivolts(15_000);
+const SPR_AVS_20V_MAX: Millivolts = Millivolts(20_000);
 
 /// Rp level on the active CC with the sniffing port's own Rd removed: the source's Rp
 /// against the attached sink's Rd (Type-C default/1.5 A/3 A vRd ranges). Under a
@@ -25,7 +37,7 @@ pub enum Rp {
 
 /// GoodCRC: control, type 1, no data objects (Table 6.4). Counted, not logged.
 pub fn is_goodcrc(header: u16) -> bool {
-    header & HEADER_KIND_COUNT_MASK == ControlMessageType::GoodCRC as u16
+    Header(header).message_type() == MessageType::Control(ControlType::GoodCrc)
 }
 
 /// Requested supply, decoded when the message is captured, against the
@@ -61,25 +73,24 @@ impl Entry {
     /// `caps`: raw PDOs of the latest Source_Capabilities, in order.
     pub fn classify(header: u16, data: &[u8], caps: &[u32]) -> Self {
         let word = |i: usize| {
-            data.get(i * 4..i * 4 + 4)
-                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            let bytes = data.as_chunks::<OBJECT_LEN>().0.get(i)?;
+            Some(u32::from_le_bytes(*bytes))
         };
-        let extended = header & HEADER_EXTENDED != 0;
-        let entry_word = if extended {
-            data.get(..2)
-                .map_or(0, |b| u16::from_le_bytes([b[0], b[1]]) as u32)
+        let typed = Header(header);
+        let entry_word = if typed.extended() {
+            data.first_chunk()
+                .map_or(0, |b| u32::from(u16::from_le_bytes(*b)))
         } else {
             word(0).unwrap_or(0)
         };
-        let objects = (header >> 12) & 7;
-        let kind = header & HEADER_TYPE_MASK;
-        let supply = match (extended, objects, kind) {
-            (false, 1.., 2) => word(0).map(|rdo| {
-                let position = (rdo >> 28) as usize;
-                let pdo = position.checked_sub(1).and_then(|i| caps.get(i).copied());
+        let supply = match typed.message_type() {
+            MessageType::Data(DataType::Request) => word(0).map(Rdo).map(|rdo| {
+                let pdo = rdo.position().and_then(|p| caps.get(p.index()).copied());
                 decode_request(rdo, pdo)
             }),
-            (false, 2.., 9) => word(0).map(|rdo| decode_request(rdo, word(1))),
+            MessageType::Data(DataType::EprRequest) if typed.object_count() > 1 => {
+                word(0).map(|rdo| decode_request(Rdo(rdo), word(1)))
+            }
             _ => None,
         };
         Self {
@@ -90,22 +101,19 @@ impl Entry {
     }
 }
 
-fn decode_request(rdo: u32, pdo: Option<u32>) -> Supply {
-    match pdo {
-        // Fixed PDO (Tables 6.8, 6.10) with a Fixed RDO (Table 6.19).
-        Some(p) if p >> 30 == 0 => Supply::Fixed {
-            mv: ((p >> 10) & 0x3ff) * FIXED_VOLTAGE_UNIT_MV,
-            ma: ((rdo >> 10) & 0x3ff) * FIXED_CURRENT_UNIT_MA,
+fn decode_request(rdo: Rdo, pdo: Option<u32>) -> Supply {
+    match pdo.map(SourcePdo::from_raw) {
+        Some(SourcePdo::Fixed(pdo)) => Supply::Fixed {
+            mv: pdo.voltage().0,
+            ma: rdo.fixed_current().0,
         },
-        // SPR PPS APDO (Table 6.13) with a PPS RDO (Table 6.21).
-        Some(p) if p >> 28 == 0b1100 => Supply::Pps {
-            mv: ((rdo >> 9) & 0xfff) * PPS_RDO_VOLTAGE_UNIT_MV,
-            ma: (rdo & 0x7f) * PPS_CURRENT_UNIT_MA,
+        Some(SourcePdo::Pps(_)) => Supply::Pps {
+            mv: rdo.pps_voltage().0,
+            ma: rdo.apdo_current().0,
         },
-        // SPR AVS or EPR AVS APDO (Tables 6.15, 6.16) with an AVS RDO (Table 6.22).
-        Some(p) if p >> 28 == 0b1110 || p >> 28 == 0b1101 => Supply::Avs {
-            mv: ((rdo >> 9) & 0xfff) * AVS_RDO_VOLTAGE_UNIT_MV,
-            ma: (rdo & 0x7f) * PPS_CURRENT_UNIT_MA,
+        Some(SourcePdo::SprAvs(_) | SourcePdo::EprAvs(_)) => Supply::Avs {
+            mv: rdo.avs_voltage().0,
+            ma: rdo.apdo_current().0,
         },
         _ => Supply::Raw,
     }
@@ -301,15 +309,15 @@ const EXTENDED: [&[u8]; 19] = [
 
 /// Label, or `None` for reserved codes (shown with their numeric type).
 pub fn name(header: u16) -> Option<&'static [u8]> {
-    let kind = (header & HEADER_TYPE_MASK) as usize;
-    let objects = (header >> 12) & 7;
-    let name = if header & 0x8000 != 0 {
+    let header = Header(header);
+    let kind = usize::from(header.type_bits());
+    let name = if header.extended() {
         if kind == 30 {
             Some(&b"VDM_EXT"[..])
         } else {
             EXTENDED.get(kind).copied()
         }
-    } else if objects == 0 {
+    } else if header.object_count() == 0 {
         CONTROL.get(kind).copied()
     } else {
         DATA.get(kind).copied()
@@ -321,15 +329,14 @@ pub fn name(header: u16) -> Option<&'static [u8]> {
 /// receivers do not verify it (Table 6.2), so it is a label, not proof.
 pub fn describe(entry: &Entry) -> [u8; 24] {
     let mut row = Row::new();
-    let header = entry.header;
-    row.text(if header & 0x100 != 0 {
-        b"SRC "
-    } else {
-        b"SNK "
+    let header = Header(entry.header);
+    row.text(match header.power_role() {
+        PowerRole::Source => b"SRC ",
+        PowerRole::Sink => b"SNK ",
     });
-    let objects = (header >> 12) & 7;
     if let Some(supply) = entry.supply {
-        row.text(if header & 0x1f == 9 { b"EQ" } else { b"RQ" })
+        let epr = header.message_type() == MessageType::Data(DataType::EprRequest);
+        row.text(if epr { b"EQ" } else { b"RQ" })
             .decimal(entry.word >> 28)
             .text(b" ");
         match supply {
@@ -355,60 +362,55 @@ pub fn describe(entry: &Entry) -> [u8; 24] {
         };
         return row.bytes;
     }
-    match name(header) {
+    match name(entry.header) {
         Some(label) => row.text(label),
         None => {
-            let class: &[u8] = if header & 0x8000 != 0 {
-                b"EXT"
-            } else if objects == 0 {
-                b"CTRL"
-            } else {
-                b"DATA"
+            let class: &[u8] = match header.message_type() {
+                MessageType::Extended(_) => b"EXT",
+                MessageType::Control(_) => b"CTRL",
+                MessageType::Data(_) => b"DATA",
             };
-            row.text(class).text(b" T").hex((header & 0x1f) as u32, 2)
+            row.text(class)
+                .text(b" T")
+                .hex(header.type_bits().into(), 2)
         }
     };
     row.text(b" ");
-    if header & 0x8000 != 0 {
-        // Extended header (Table 6.57): Data Size, Chunk Number, Request Chunk.
-        let ext = entry.word;
-        row.decimal(ext & u32::from(EXTENDED_SIZE_MASK)).text(b"B");
-        let chunk = (ext >> 11) & 0xf;
-        if ext & 0x400 != 0 {
-            row.text(b" RQC").decimal(chunk);
-        } else if ext & 0x8000 != 0 && chunk != 0 {
-            row.text(b" C").decimal(chunk);
+    match header.message_type() {
+        MessageType::Extended(_) => {
+            let extended = ExtendedHeader(entry.word as u16);
+            row.decimal(extended.data_size() as u32).text(b"B");
+            let chunk = extended.chunk_number().into();
+            if extended.request_chunk() {
+                row.text(b" RQC").decimal(chunk);
+            } else if extended.chunked() && chunk != 0 {
+                row.text(b" C").decimal(chunk);
+            }
         }
-    } else if objects == 0 {
-        row.text(b"#").decimal(((header >> 9) & 7) as u32);
-    } else {
-        match header & 0x1f {
-            1 | 4 => {
-                row.text(b"N").decimal(objects as u32);
-            }
-            // Structured VDM header (Table 6.33): SVID and command.
-            15 => {
-                row.hex(entry.word >> 16, 4)
-                    .text(b":")
-                    .hex(entry.word & 0x1f, 2);
-            }
-            // Alert Data Object (Table 6.25): Type of Alert byte.
-            6 => {
-                row.hex(entry.word >> 24, 2);
-            }
-            _ => {
-                row.hex(entry.word, 8);
-            }
+        MessageType::Control(_) => {
+            row.text(b"#").decimal(header.message_id().into());
+        }
+        MessageType::Data(DataType::SourceCapabilities | DataType::SinkCapabilities) => {
+            row.text(b"N").decimal(header.object_count() as u32);
+        }
+        MessageType::Data(DataType::VendorDefined) => {
+            let vdm = VdmHeader(entry.word);
+            row.hex(vdm.svid().into(), 4)
+                .text(b":")
+                .hex(entry.word & 0x1f, 2);
+        }
+        // Alert Data Object (Table 6.25): Type of Alert byte.
+        MessageType::Data(DataType::Alert) => {
+            row.hex(entry.word >> 24, 2);
+        }
+        MessageType::Data(_) => {
+            row.hex(entry.word, 8);
         }
     }
     if row.column() <= 21 {
-        let revision = (header >> 6) & 3;
         row.bytes[22] = b'R';
-        row.bytes[23] = if revision == 0 {
-            b'1'
-        } else {
-            b'1' + revision as u8
-        };
+        // The field counts from revision 1.0 (Table 6.2), also when Reserved.
+        row.bytes[23] = b'1' + (entry.header >> 6 & 3) as u8;
     }
     row.bytes
 }
@@ -417,55 +419,54 @@ pub fn describe(entry: &Entry) -> [u8; 24] {
 pub fn describe_pdo(index: usize, raw: u32) -> [u8; 24] {
     let mut row = Row::new();
     row.decimal(index as u32 + 1).text(b" ");
-    match raw >> 28 {
-        0..=3 => {
+    match SourcePdo::from_raw(raw) {
+        SourcePdo::Fixed(pdo) => {
             row.text(b"FIX ")
-                .fixed(((raw >> 10) & 0x3ff) * FIXED_VOLTAGE_UNIT_MV, 2)
+                .fixed(pdo.voltage().0, 2)
                 .text(b"V ")
-                .fixed((raw & 0x3ff) * 10, 2)
+                .fixed(pdo.max_current().0, 2)
                 .text(b"A");
         }
-        0b1100 => {
+        SourcePdo::Pps(pdo) => {
             row.text(b"PPS ")
-                .fixed(((raw >> 8) & 0xff) * PPS_PDO_VOLTAGE_UNIT_MV, 1)
+                .fixed(pdo.min_voltage().0, 1)
                 .text(b"-")
-                .fixed(((raw >> 17) & 0xff) * PPS_PDO_VOLTAGE_UNIT_MV, 1)
+                .fixed(pdo.max_voltage().0, 1)
                 .text(b"V ")
-                .fixed((raw & 0x7f) * PPS_CURRENT_UNIT_MA, 2)
+                .fixed(pdo.max_current().0, 2)
                 .text(b"A");
         }
-        0b1110 => {
+        SourcePdo::SprAvs(pdo) => {
             // The APDO has no voltage field: its range follows from the 15-20 V
             // current, zero for a 9-15 V Source (Table 6.15). One current when
             // both ranges share it.
-            let ma_15v = ((raw >> 10) & 0x3ff) * AVS_PDO_CURRENT_UNIT_MA;
-            let ma_20v = (raw & 0x3ff) * AVS_PDO_CURRENT_UNIT_MA;
-            let max_mv = if ma_20v == 0 {
-                SPR_AVS_15V_MAX_MV
+            let (up_to_15v, up_to_20v) = (pdo.max_current_15v(), pdo.max_current_20v());
+            let max = if up_to_20v == Milliamps(0) {
+                SPR_AVS_15V_MAX
             } else {
-                SPR_AVS_MAX_MV
+                SPR_AVS_20V_MAX
             };
             row.text(b"AVS ")
-                .decimal(SPR_AVS_MIN_MV / MILLI_PER_UNIT)
+                .decimal(SPR_AVS_MIN.0 / MILLI_PER_UNIT)
                 .text(b"-")
-                .decimal(max_mv / MILLI_PER_UNIT)
+                .decimal(max.0 / MILLI_PER_UNIT)
                 .text(b"V ")
-                .fixed(ma_15v, 2)
+                .fixed(up_to_15v.0, 2)
                 .text(b"A");
-            if ma_20v != 0 && ma_20v != ma_15v {
-                row.text(b"/").fixed(ma_20v, 2).text(b"A");
+            if up_to_20v != Milliamps(0) && up_to_20v != up_to_15v {
+                row.text(b"/").fixed(up_to_20v.0, 2).text(b"A");
             }
         }
-        0b1101 => {
+        SourcePdo::EprAvs(pdo) => {
             row.text(b"EAVS ")
-                .fixed(((raw >> 8) & 0xff) * AVS_PDO_VOLTAGE_UNIT_MV, 1)
+                .fixed(pdo.source_min_voltage().0, 1)
                 .text(b"-")
-                .fixed(((raw >> 17) & 0x1ff) * AVS_PDO_VOLTAGE_UNIT_MV, 1)
+                .fixed(pdo.max_voltage().0, 1)
                 .text(b"V ")
-                .decimal(raw & 0xff)
+                .decimal(pdo.power().0 / MILLI_PER_UNIT)
                 .text(b"W");
         }
-        _ => {
+        SourcePdo::Battery(_) | SourcePdo::Variable(_) | SourcePdo::Invalid(_) => {
             row.text(b"RAW ").hex(raw, 8);
         }
     }
@@ -486,7 +487,7 @@ pub fn describe_sink_pdo(index: usize, raw: u32) -> [u8; SINK_PDO_COLUMNS] {
         .map_or(0, |last| last + 1);
     let mut result = [b' '; SINK_PDO_COLUMNS];
     result[..length].copy_from_slice(&description[..length]);
-    if let Some(mw) = sink_power_mw(raw) {
+    if let Some(Milliwatts(mw)) = sink_power(raw) {
         let mut power = Row::new();
         power.text(b" (");
         if mw.is_multiple_of(MILLI_PER_UNIT) {
@@ -505,81 +506,45 @@ pub fn describe_sink_pdo(index: usize, raw: u32) -> [u8; SINK_PDO_COLUMNS] {
     result
 }
 
-/// Sink flags and operational current use Sink layouts (Tables 6.9–6.12, 6.14,
-/// 6.17; legacy SPR AVS uses Table 6.15 per section 6.4.1.3.10).
+/// Voltage, current and power are in the same places of Source and Sink objects
+/// (Tables 6.8-6.17); only the flags differ. Sinks may still send the deprecated
+/// SPR AVS (section 6.4.1.3.10), which `SinkPdo` leaves undecoded.
 fn sink_pdo_row(index: usize, raw: u32) -> [u8; 24] {
-    use usbpd::protocol_layer::message::data::sink_capabilities::{
-        SinkPowerDataObject, parse_raw_pdo,
-    };
     let mut row = Row::new();
     row.decimal(index as u32 + 1).text(b" ");
-    match parse_raw_pdo(raw) {
-        // Fixed/PPS/AVS numeric fields have the same units as the source layouts;
-        // describe_pdo does not interpret their role-specific flags.
-        SinkPowerDataObject::FixedSupply(_)
-        | SinkPowerDataObject::Pps(_)
-        | SinkPowerDataObject::SprAvs(_)
-        | SinkPowerDataObject::EprAvs(_) => return describe_pdo(index, raw),
-        SinkPowerDataObject::VariableSupply(pdo) => {
-            // Table 6.12: 50 mV voltage units, 10 mA operational-current units.
+    match SourcePdo::from_raw(raw) {
+        SourcePdo::Variable(pdo) => {
             row.text(b"VAR ")
-                .fixed(u32::from(pdo.raw_min_voltage()) * FIXED_VOLTAGE_UNIT_MV, 1)
+                .fixed(pdo.min_voltage().0, 1)
                 .text(b"-")
-                .fixed(u32::from(pdo.raw_max_voltage()) * FIXED_VOLTAGE_UNIT_MV, 1)
+                .fixed(pdo.max_voltage().0, 1)
                 .text(b"V ")
-                .fixed(
-                    u32::from(pdo.raw_operational_current()) * FIXED_CURRENT_UNIT_MA,
-                    2,
-                )
+                .fixed(pdo.max_current().0, 2)
                 .text(b"A");
         }
-        SinkPowerDataObject::Battery(pdo) => {
-            // Table 6.11: 50 mV voltage units, 250 mW operational-power units.
+        SourcePdo::Battery(pdo) => {
             row.text(b"BAT ")
-                .fixed(u32::from(pdo.raw_min_voltage()) * FIXED_VOLTAGE_UNIT_MV, 1)
+                .fixed(pdo.min_voltage().0, 1)
                 .text(b"-")
-                .fixed(u32::from(pdo.raw_max_voltage()) * FIXED_VOLTAGE_UNIT_MV, 1)
+                .fixed(pdo.max_voltage().0, 1)
                 .text(b"V ")
-                .fixed(
-                    u32::from(pdo.raw_operational_power()) * BATTERY_POWER_UNIT_MW,
-                    2,
-                )
+                .fixed(pdo.max_power().0, 2)
                 .text(b"W");
         }
-        SinkPowerDataObject::Unknown(_) => {
-            row.text(b"RAW ").hex(raw, 8);
-        }
+        _ => return describe_pdo(index, raw),
     }
     row.bytes
 }
 
-/// Derived mW for PDOs carrying current. Battery/EPR AVS already carry watts.
-fn sink_power_mw(raw: u32) -> Option<u32> {
-    use usbpd::protocol_layer::message::data::sink_capabilities::{
-        SinkPowerDataObject, parse_raw_pdo,
-    };
-    let vi = |mv: u32, ma: u32| mv * ma / MILLI_PER_UNIT;
-    Some(match parse_raw_pdo(raw) {
-        SinkPowerDataObject::FixedSupply(pdo) => vi(
-            u32::from(pdo.raw_voltage()) * FIXED_VOLTAGE_UNIT_MV,
-            u32::from(pdo.raw_operational_current()) * FIXED_CURRENT_UNIT_MA,
-        ),
-        SinkPowerDataObject::VariableSupply(pdo) => vi(
-            u32::from(pdo.raw_max_voltage()) * FIXED_VOLTAGE_UNIT_MV,
-            u32::from(pdo.raw_operational_current()) * FIXED_CURRENT_UNIT_MA,
-        ),
-        SinkPowerDataObject::Pps(pdo) => vi(
-            u32::from(pdo.raw_max_voltage()) * PPS_PDO_VOLTAGE_UNIT_MV,
-            u32::from(pdo.raw_max_current()) * PPS_CURRENT_UNIT_MA,
-        ),
-        SinkPowerDataObject::SprAvs(pdo) => vi(
-            SPR_AVS_15V_MAX_MV,
-            u32::from(pdo.raw_max_current_15v()) * AVS_PDO_CURRENT_UNIT_MA,
-        )
-        .max(vi(
-            SPR_AVS_MAX_MV,
-            u32::from(pdo.raw_max_current_20v()) * AVS_PDO_CURRENT_UNIT_MA,
-        )),
+/// Derived power for PDOs carrying current. Battery/EPR AVS already carry watts.
+fn sink_power(raw: u32) -> Option<Milliwatts> {
+    Some(match SourcePdo::from_raw(raw) {
+        SourcePdo::Fixed(pdo) => pdo.voltage().power(pdo.max_current()),
+        SourcePdo::Variable(pdo) => pdo.max_voltage().power(pdo.max_current()),
+        SourcePdo::Pps(pdo) => pdo.max_voltage().power(pdo.max_current()),
+        SourcePdo::SprAvs(pdo) => SPR_AVS_15V_MAX
+            .power(pdo.max_current_15v())
+            .max(SPR_AVS_20V_MAX.power(pdo.max_current_20v())),
         _ => return None,
     })
 }

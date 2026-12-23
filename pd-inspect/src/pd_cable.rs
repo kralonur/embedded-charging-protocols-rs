@@ -5,7 +5,31 @@
 //! Callers must first validate CRC, message type, revision and SOP' addressing.
 //! Advertised properties are not electrical qualification or permission to raise power.
 
-pub use usbpd_traits::{CableReport, CableStatus};
+/// How asking the cable for its identity ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CableStatus {
+    /// Identity ACK received.
+    Identity,
+    Nak,
+    /// Not retried automatically.
+    Busy,
+    /// No answer before the deadline.
+    Timeout,
+    /// Not sent: Rp was not SinkTxOK, or a Message from the port partner took
+    /// priority (sections 7.2, 7.3).
+    Deferred,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CableReport {
+    pub status: CableStatus,
+    /// Identity objects as received, including the VDM Header.
+    pub objects: [u32; MAX_DATA_OBJECTS],
+    pub count: u8,
+    /// Interpreted cable revision code (1=PD2, 2=PD3), not the partner revision.
+    /// Received code 0 is normalized to 1 (Table 6.2).
+    pub revision: u8,
+}
 
 // USB-IF's assigned SVID for standard discovery (USB PD Table 6.33).
 pub(crate) const USB_IF_SVID: u16 = 0xff00;

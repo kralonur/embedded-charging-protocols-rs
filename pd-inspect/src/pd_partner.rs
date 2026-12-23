@@ -17,11 +17,26 @@
 //!   the SCEDB reports. Alerts can refresh earlier answers (Table 7.9).
 //!
 //! Explicit port scans additionally ask Get_Sink_Cap and SOP Discover Identity
-//! without changing power role. This profile uses PD3 for every query. Extended
-//! answers fit one Chunk (26 bytes); ordinary answers fit seven objects (28
-//! bytes), so no Chunking layer is needed.
-use crate::pd_constants::SPR_MAX_W;
-pub use usbpd::sink::device_policy_manager::PartnerQuery;
+//! without changing power role.
+use pd_message::{MAX_DATA_OBJECTS, OBJECT_LEN, message::Objects, vdm::Identity};
+
+/// One information request to the port partner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartnerQuery {
+    /// Get_Sink_Cap -> the partner's SPR Sink_Capabilities.
+    SinkCapabilities,
+    /// SOP Structured VDM Discover Identity, without a data-role swap.
+    DiscoverIdentity,
+    SourceCapabilitiesExtended,
+    Revision,
+    ManufacturerInfo,
+    SourceInfo,
+    Status,
+    /// Get_Battery_Cap for this Battery reference (Table 6.62).
+    BatteryCapabilities(u8),
+    /// Get_Battery_Status for this Battery reference (Table 6.63).
+    BatteryStatus(u8),
+}
 
 // SCEDB field units and limits from Table 6.59, not caller ratings.
 const PEAK_OVERLOAD_MAX: u16 = 25;
@@ -33,13 +48,14 @@ const LOAD_STEP_HIGH_MA_PER_US: u16 = 500;
 const IOC_NORMAL_PERCENT: u8 = 25;
 const IOC_HIGH_PERCENT: u8 = 90;
 const MAX_BATTERIES_PER_KIND: u8 = 4;
+// SPR maximum PDP in watts (Table 2.4).
+const SPR_MAX_W: u8 = 100;
 // EPR maximum PDP in watts (section 3.2.5.3).
 const EPR_MAX_W: u8 = 240;
 // Battery references: fixed Batteries 0..3, hot swappable Battery Slots 4..7
 // (Tables 6.62, 6.63).
 const FIRST_FIXED_BATTERY: u8 = 0;
 const FIRST_HOT_SWAP_BATTERY: u8 = 4;
-const LAST_BATTERY_REF: u8 = 7;
 // Battery capacity field values (Tables 6.24, 6.64): 0 no Battery, FFFFh unknown.
 const BATTERY_NOT_PRESENT: u16 = 0;
 const BATTERY_CAPACITY_UNKNOWN: u16 = 0xffff;
@@ -207,7 +223,7 @@ impl SourceExtended {
             internal_battery: block[21] & 4 != 0,
             fixed_batteries: count(block[22] & 0xf),
             hot_swap_slots: count(block[22] >> 4),
-            spr_pdp_w: (u32::from(block[23]) <= SPR_MAX_W).then_some(block[23]),
+            spr_pdp_w: (block[23] <= SPR_MAX_W).then_some(block[23]),
             epr_pdp_w: block.get(24).copied().filter(|&w| w <= EPR_MAX_W),
         })
     }
@@ -460,36 +476,25 @@ impl Status {
     }
 }
 
+/// All data objects of one message; `None` for a length that no message has.
+pub fn objects(block: &[u8]) -> Option<Objects> {
+    let (words, []) = block.as_chunks::<OBJECT_LEN>() else {
+        return None;
+    };
+    let mut raw = [0; MAX_DATA_OBJECTS];
+    let used = raw.get_mut(..words.len()).filter(|used| !used.is_empty())?;
+    for (slot, word) in used.iter_mut().zip(words) {
+        *slot = u32::from_le_bytes(*word);
+    }
+    Objects::new(used)
+}
+
 /// Outcomes of one explicitly requested SOP partner scan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PortInfo {
-    pub sink: Answer<crate::pd_port::Objects>,
-    pub identity: Answer<crate::pd_port::Identity>,
+    pub sink: Answer<Objects>,
+    pub identity: Answer<Identity>,
 }
-impl PortInfo {
-    pub(crate) const PENDING: Self = Self {
-        sink: Answer::Pending,
-        identity: Answer::Pending,
-    };
-    pub(crate) fn next_query(&self) -> Option<PartnerQuery> {
-        if self.sink.is_pending() {
-            Some(PartnerQuery::SinkCapabilities)
-        } else if self.identity.is_pending() {
-            Some(PartnerQuery::DiscoverIdentity)
-        } else {
-            None
-        }
-    }
-    pub(crate) fn interrupt(&mut self) {
-        if self.sink.is_pending() {
-            self.sink = Answer::Interrupted;
-        }
-        if self.identity.is_pending() {
-            self.identity = Answer::Interrupted;
-        }
-    }
-}
-
 /// Everything learned from the information requests in one session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PartnerInfo {
@@ -570,12 +575,13 @@ impl PartnerInfo {
     pub fn answer(&mut self, query: PartnerQuery, block: &[u8]) -> bool {
         match query {
             PartnerQuery::SinkCapabilities => self.port.as_mut().is_some_and(|port| {
-                crate::pd_port::Objects::decode(block)
+                objects(block)
                     .map(|objects| port.sink = Answer::Value(objects))
                     .is_some()
             }),
             PartnerQuery::DiscoverIdentity => self.port.as_mut().is_some_and(|port| {
-                crate::pd_port::Identity::decode(block)
+                objects(block)
+                    .and_then(Identity::from_ack)
                     .map(|identity| port.identity = Answer::Value(identity))
                     .is_some()
             }),
@@ -614,17 +620,6 @@ impl PartnerInfo {
     }
 }
 
-/// Header bits both gates compare (`& 0xf1ff`: MessageID left out): PD3,
-/// Sink/UFP, Control, no Data Objects (sections 6.3.17, 6.3.24).
-pub const GET_SOURCE_CAP_EXTENDED_HEADER: u16 = 0x0091;
-pub const GET_REVISION_HEADER: u16 = 0x0098;
-pub const GET_SOURCE_INFO_HEADER: u16 = 0x0097;
-pub const GET_STATUS_HEADER: u16 = 0x0092;
-/// PD3 Sink/UFP Get_Sink_Cap and one-object SOP Discover Identity (Tables 6.2,
-/// 6.4, 6.5 and 6.33).
-pub const GET_SINK_CAP_HEADER: u16 = 0x0088;
-pub const DISCOVER_IDENTITY_HEADER: u16 = 0x108f;
-
 pub const fn is_port_query(query: PartnerQuery) -> bool {
     matches!(
         query,
@@ -632,222 +627,9 @@ pub const fn is_port_query(query: PartnerQuery) -> bool {
     )
 }
 
-/// The response window from the request's GoodCRC, in milliseconds (Table 7.10).
-pub const fn query_response_ms(query: PartnerQuery) -> u64 {
-    if matches!(query, PartnerQuery::DiscoverIdentity) {
-        usbpd_traits::VDM_RESPONSE_MS
-    } else {
-        usbpd_traits::SENDER_RESPONSE_MS
-    }
-}
-/// Get_Manufacturer_Info: Extended, one Data Object, PD3, Sink/UFP, type
-/// 00110b; then Chunked Chunk 0 of 2 bytes, Target 0 (Port), Ref 0 (Table 6.65).
-pub const GET_MANUFACTURER_INFO_HEADER: u16 = 0x9086;
-pub const GET_MANUFACTURER_INFO_BODY: [u8; 4] = [0x02, 0x80, 0, 0];
-/// Get_Battery_Cap and Get_Battery_Status: Extended, one Data Object, PD3,
-/// Sink/UFP, type 00011b / 00100b; then Chunked Chunk 0 of 1 byte, the Battery
-/// reference (Tables 6.62, 6.63) and 00h padding.
-pub const GET_BATTERY_CAP_HEADER: u16 = 0x9083;
-pub const GET_BATTERY_STATUS_HEADER: u16 = 0x9084;
-const GET_BATTERY_EXTENDED_HEADER: [u8; 2] = [0x01, 0x80];
-
-/// The request an outgoing SOP Message is, if it is exactly one of them.
-pub fn query_request(bytes: &[u8]) -> Option<PartnerQuery> {
-    let header = u16::from_le_bytes([*bytes.first()?, *bytes.get(1)?]) & 0xf1ff;
-    match (header, &bytes[2..]) {
-        (GET_SOURCE_CAP_EXTENDED_HEADER, []) => Some(PartnerQuery::SourceCapabilitiesExtended),
-        (GET_REVISION_HEADER, []) => Some(PartnerQuery::Revision),
-        (GET_SOURCE_INFO_HEADER, []) => Some(PartnerQuery::SourceInfo),
-        (GET_STATUS_HEADER, []) => Some(PartnerQuery::Status),
-        (GET_SINK_CAP_HEADER, []) => Some(PartnerQuery::SinkCapabilities),
-        (DISCOVER_IDENTITY_HEADER, [a, b, c, d])
-            if matches!(
-                u32::from_le_bytes([*a, *b, *c, *d]),
-                crate::pd_port::DISCOVER_IDENTITY | 0xff00_a001 | 0xff00_8001
-            ) =>
-        {
-            Some(PartnerQuery::DiscoverIdentity)
-        }
-        (GET_MANUFACTURER_INFO_HEADER, body) if body == GET_MANUFACTURER_INFO_BODY => {
-            Some(PartnerQuery::ManufacturerInfo)
-        }
-        (GET_BATTERY_CAP_HEADER, [e0, e1, reference, 0])
-            if [*e0, *e1] == GET_BATTERY_EXTENDED_HEADER && *reference <= LAST_BATTERY_REF =>
-        {
-            Some(PartnerQuery::BatteryCapabilities(*reference))
-        }
-        (GET_BATTERY_STATUS_HEADER, [e0, e1, reference, 0])
-            if [*e0, *e1] == GET_BATTERY_EXTENDED_HEADER && *reference <= LAST_BATTERY_REF =>
-        {
-            Some(PartnerQuery::BatteryStatus(*reference))
-        }
-        _ => None,
-    }
-}
-
-/// How a received SOP Message relates to the request awaiting its answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Reply {
-    /// The answer, framed exactly.
-    Answer,
-    /// PD3 Not_Supported.
-    NotSupported,
-    /// Matching Structured VDM NAK or BUSY, with no additional objects.
-    Nak,
-    Busy,
-    /// The answer's Message type, but not a valid PD3 answer: fail closed.
-    Malformed,
-    /// Any other Message (for a well-formed one: a Protocol Error, 9.2.5.2.1).
-    Other,
-}
-
-/// Classify `frame` (Message Header and payload, no CRC) while `query` awaits
-/// its answer. The answers are PD3 only and fit one Chunk: Chunked, Chunk 0,
-/// no Chunk request, the Data Objects the Data Size needs (Table 6.57;
-/// Extended Header bit 9 is Reserved and ignored; the 00h padding is not
-/// checked, the Data Size defines the content). SCEDB 24..26 bytes (section
-/// 6.5, Table 6.57 Data Size), Manufacturer_Info 4..26 bytes (Table 6.66),
-/// Status 5..26 bytes (Table 6.60 and section 6.5), Revision exactly one RMDO
-/// (section 6.4.11), Source_Info one or more SIDOs (section 6.4.10;
-/// objects past it are Ignored like the bytes of section 6.5), Battery_Capabilities
-/// 9..26 bytes (Table 6.64), Battery_Status exactly one BSDO (section 6.4.4).
-pub fn query_answer(query: PartnerQuery, frame: &[u8]) -> Reply {
-    let [low, high, ..] = *frame else {
-        return Reply::Other;
-    };
-    let header = u16::from_le_bytes([low, high]);
-    let pd3 = (header >> 6) & 3 == 2;
-    let objects = ((header >> 12) & 7) as usize;
-    if header & 0xf01f == 0x0010 {
-        return if pd3 && frame.len() == 2 {
-            Reply::NotSupported
-        } else {
-            Reply::Malformed
-        };
-    }
-    let (extended, kind, sizes) = match query {
-        PartnerQuery::SinkCapabilities => (false, 4, 1..=7),
-        PartnerQuery::DiscoverIdentity => (false, 15, 1..=7),
-        PartnerQuery::SourceCapabilitiesExtended => (true, 1, 24..=26),
-        PartnerQuery::ManufacturerInfo => (true, 7, 4..=26),
-        PartnerQuery::Status => (true, 2, 5..=26),
-        // With no Data Object these headers are Wait and VCONN_Swap (Table 6.4).
-        PartnerQuery::Revision => (false, 12, 1..=1),
-        PartnerQuery::SourceInfo => (false, 11, 1..=7),
-        PartnerQuery::BatteryCapabilities(_) => (true, 5, BCDB_LEN as u16..=26),
-        // With no Data Object this header is Ping (Table 6.4).
-        PartnerQuery::BatteryStatus(_) => (false, 5, 1..=1),
-    };
-    if header & 0x801f != (u16::from(extended) << 15) | kind || (!extended && objects == 0) {
-        return Reply::Other;
-    }
-    let valid = pd3
-        && frame.len() == 2 + objects * 4
-        && if extended {
-            frame.len() >= 4 && {
-                let extended_header = u16::from_le_bytes([frame[2], frame[3]]) & 0xfdff;
-                let size = extended_header & 0x1ff;
-                extended_header & 0xfe00 == 0x8000
-                    && sizes.contains(&size)
-                    && objects == (2 + size as usize).div_ceil(4)
-            }
-        } else {
-            sizes.contains(&(objects as u16))
-        };
-    if !valid {
-        return Reply::Malformed;
-    }
-    if query == PartnerQuery::DiscoverIdentity {
-        use crate::pd_port::{IdentityReply, Objects, identity_reply, is_identity_response};
-        // A request, Attention or other VDM is not this answer: an unexpected
-        // Message in the AMS, answered with Soft_Reset (Table 7.1).
-        if !is_identity_response(u32::from_le_bytes([frame[2], frame[3], frame[4], frame[5]])) {
-            return Reply::Other;
-        }
-        return match Objects::decode(&frame[2..])
-            .and_then(|objects| identity_reply(objects.as_slice()))
-        {
-            Some(IdentityReply::Ack) => Reply::Answer,
-            Some(IdentityReply::Nak) => Reply::Nak,
-            Some(IdentityReply::Busy) => Reply::Busy,
-            None => Reply::Malformed,
-        };
-    }
-    Reply::Answer
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn port_wire_gates_require_exact_requests_and_bounded_matching_replies() {
-        use PartnerQuery::{DiscoverIdentity, SinkCapabilities};
-        assert_eq!(query_request(&[0x88, 0x02]), Some(SinkCapabilities));
-        for version in [0x2800u32, 0x2000, 0] {
-            let mut request = std::vec![0x8f, 0x14];
-            request.extend_from_slice(&(0xff00_8001 | version).to_le_bytes());
-            assert_eq!(query_request(&request), Some(DiscoverIdentity));
-            request[1] |= 1; // Source role cannot initiate through this sink gate.
-            assert_eq!(query_request(&request), None);
-        }
-        let frame = |header: u16, objects: &[u32]| {
-            let mut frame = header.to_le_bytes().to_vec();
-            frame.extend(objects.iter().flat_map(|raw| raw.to_le_bytes()));
-            frame
-        };
-        let objects = [0xff00_a041u32, 0xd040_04e8, 0, 0x6860_0000];
-        assert_eq!(
-            query_answer(DiscoverIdentity, &frame(0x49af, &objects)),
-            Reply::Answer
-        );
-        // Another SVID or command, or the partner's own request, is unexpected
-        // (Soft_Reset); an Invalid minor is malformed; Object Position is ignored.
-        for (vdm, reply) in [
-            (0x1234_a041u32, Reply::Other),
-            (0xff00_a042, Reply::Other),
-            (0xff00_a001, Reply::Other),
-            (0xff00_b041, Reply::Malformed),
-            (0xff00_a141, Reply::Answer),
-        ] {
-            let mut wrong = objects;
-            wrong[0] = vdm;
-            assert_eq!(
-                query_answer(DiscoverIdentity, &frame(0x49af, &wrong)),
-                reply
-            );
-        }
-        assert_eq!(
-            query_answer(DiscoverIdentity, &frame(0x19af, &[0xff00_a081])),
-            Reply::Nak
-        );
-        assert_eq!(
-            query_answer(DiscoverIdentity, &frame(0x19af, &[0xff00_a0c1])),
-            Reply::Busy
-        );
-        assert_eq!(
-            query_answer(DiscoverIdentity, &frame(0x49af, &[0xff00_a0c1, 0, 0, 0])),
-            Reply::Malformed
-        );
-        assert_eq!(
-            query_answer(SinkCapabilities, &frame(0x79a4, &[0x3601_912c; 7])),
-            Reply::Answer
-        );
-        assert_eq!(
-            query_answer(SinkCapabilities, &frame(0x79a4, &[0x3601_912c; 6])),
-            Reply::Malformed
-        );
-    }
-
-    fn chunk(header: u16, block: &[u8]) -> std::vec::Vec<u8> {
-        let mut frame = header.to_le_bytes().to_vec();
-        frame.extend_from_slice(&[block.len() as u8, 0x80]);
-        frame.extend_from_slice(block);
-        while frame.len() % 4 != 2 {
-            frame.push(0);
-        }
-        frame
-    }
 
     #[test]
     fn scedb_decodes_every_field_and_ignores_reserved_bits() {
@@ -927,6 +709,50 @@ mod tests {
             SourceExtended::decode(&block).unwrap().load_step_ma_per_us,
             150
         );
+    }
+
+    // Only a complete message may become an answer; a cut-off identity must not
+    // be shown with invented objects.
+    #[test]
+    fn port_answers_need_complete_messages() {
+        let mut info = PartnerInfo {
+            port: Some(PortInfo {
+                sink: Answer::Pending,
+                identity: Answer::Pending,
+            }),
+            ..PartnerInfo::PENDING
+        };
+        let bytes = |objects: &[u32]| -> std::vec::Vec<u8> {
+            objects.iter().flat_map(|raw| raw.to_le_bytes()).collect()
+        };
+        let sink = bytes(&[0x3601_912c; 7]);
+        for bad in [&sink[..0], &sink[..27], &[0; 32]] {
+            assert!(!info.answer(PartnerQuery::SinkCapabilities, bad));
+        }
+        assert!(info.answer(PartnerQuery::SinkCapabilities, &sink));
+        let ack = [0xff00_a041, 0xd040_04e8, 0, 0x6860_0000];
+        for bad in [
+            &ack[..3],
+            &[0xff00_a081],
+            &[0xff00_a042, ack[1], ack[2], ack[3]],
+        ] {
+            assert!(!info.answer(PartnerQuery::DiscoverIdentity, &bytes(bad)));
+        }
+        assert!(info.answer(PartnerQuery::DiscoverIdentity, &bytes(&ack)));
+        let Some(PortInfo {
+            sink: Answer::Value(sink),
+            identity: Answer::Value(identity),
+        }) = info.port
+        else {
+            panic!("missing answers");
+        };
+        assert_eq!(sink.as_slice(), [0x3601_912c; 7]);
+        assert_eq!(identity.objects(), ack);
+        assert_eq!(
+            (identity.header().vid(), identity.product().pid()),
+            (0x04e8, 0x6860)
+        );
+        assert!(identity.ufp_vdo().is_none() && identity.dfp_vdo().is_none());
     }
 
     #[test]
@@ -1042,56 +868,10 @@ mod tests {
         assert!(!alert_wants_status(1 << 25 | 0xf << 20 | 0xffff));
     }
 
-    #[test]
-    fn source_info_and_status_requests_and_answers_are_framed_exactly() {
-        use PartnerQuery::*;
-        assert_eq!(query_request(&[0x97, 0x02]), Some(SourceInfo));
-        assert_eq!(query_request(&[0x92, 0x04]), Some(Status));
-        assert_eq!(query_request(&[0x57, 0x02]), None); // PD2
-        // Source_Info: one, two or more SIDOs; no Data Object is a VCONN_Swap.
-        assert_eq!(
-            query_answer(SourceInfo, &[0xab, 0x13, 0, 0, 0, 0]),
-            Reply::Answer
-        );
-        assert_eq!(
-            query_answer(SourceInfo, &[0xab, 0x23, 0, 0, 0, 0, 0, 0, 0, 0]),
-            Reply::Answer
-        );
-        assert_eq!(
-            query_answer(
-                SourceInfo,
-                &[0xab, 0x33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-            ),
-            Reply::Answer
-        );
-        assert_eq!(
-            query_answer(SourceInfo, &[0x6b, 0x13, 0, 0, 0, 0]),
-            Reply::Malformed
-        ); // PD2
-        assert_eq!(
-            query_answer(SourceInfo, &[0xab, 0x23, 0, 0, 0, 0]),
-            Reply::Malformed
-        ); // short
-        assert_eq!(query_answer(SourceInfo, &[0xab, 0x03]), Reply::Other);
-        // Status: 5..26 bytes in one Chunk.
-        let status = |size: usize| {
-            chunk(
-                0x81a2 | ((2 + size as u16).div_ceil(4) << 12),
-                &std::vec![0; size],
-            )
-        };
-        assert_eq!(query_answer(Status, &status(7)), Reply::Answer);
-        assert_eq!(query_answer(Status, &status(5)), Reply::Answer);
-        assert_eq!(query_answer(Status, &status(4)), Reply::Malformed);
-        assert_eq!(query_answer(Status, &chunk(0xf1a1, &[1; 25])), Reply::Other);
-        // SCEDB
-    }
-
     // Battery answers must decode the no-Battery, unknown and invalid-reference
-    // codes apart, and only the exact requests and answers may pass the gates.
+    // codes apart.
     #[test]
-    fn battery_requests_and_answers() {
-        use PartnerQuery as Q;
+    fn battery_answers_decode() {
         let caps =
             BatteryCapabilities::decode(&[0x34, 0x12, 0x78, 0x56, 0xa0, 0x02, 0xff, 0xff, 0xfe])
                 .unwrap();
@@ -1129,50 +909,6 @@ mod tests {
             (missing.present, missing.battery, missing.invalid_reference),
             (Capacity::Unknown, None, true)
         );
-
-        assert_eq!(
-            query_request(&[0x83, 0x92, 1, 0x80, 0, 0]),
-            Some(Q::BatteryCapabilities(0))
-        );
-        assert_eq!(
-            query_request(&[0x84, 0x90, 1, 0x80, 4, 0]),
-            Some(Q::BatteryStatus(4))
-        );
-        for bad in [
-            &[0x83u8, 0x92, 1, 0x80, 8, 0][..], // reference out of range
-            &[0x83, 0x92, 2, 0x80, 0, 0],       // Data Size 2
-            &[0x83, 0x92, 1, 0x80, 0, 1],       // padding
-            &[0x43, 0x92, 1, 0x80, 0, 0],       // PD2
-        ] {
-            assert_eq!(query_request(bad), None, "{bad:02x?}");
-        }
-        let bcdb = |size: usize| {
-            chunk(
-                0x80a5 | ((2 + size as u16).div_ceil(4) << 12),
-                &std::vec![0; size],
-            )
-        };
-        assert_eq!(
-            query_answer(Q::BatteryCapabilities(0), &bcdb(9)),
-            Reply::Answer
-        );
-        assert_eq!(
-            query_answer(Q::BatteryCapabilities(0), &bcdb(8)),
-            Reply::Malformed
-        );
-        assert_eq!(
-            query_answer(Q::BatteryStatus(0), &[0xa5, 0x13, 0, 6, 0x50, 0x01]),
-            Reply::Answer
-        );
-        assert_eq!(
-            query_answer(Q::BatteryStatus(0), &[0xa5, 0x23, 0, 0, 0, 0, 0, 0, 0, 0]),
-            Reply::Malformed
-        );
-        assert_eq!(
-            query_answer(Q::BatteryStatus(0), &[0xa5, 0x03]),
-            Reply::Other
-        ); // Ping
-        assert_eq!(query_answer(Q::BatteryStatus(0), &bcdb(9)), Reply::Other);
     }
 
     #[test]
@@ -1195,108 +931,5 @@ mod tests {
             &0x0150_0600u32.to_le_bytes()
         ));
         assert_eq!(info.battery_query(), None);
-    }
-
-    #[test]
-    fn requests_are_recognized_exactly() {
-        assert_eq!(
-            query_request(&[0x91, 0x00]),
-            Some(PartnerQuery::SourceCapabilitiesExtended)
-        );
-        assert_eq!(query_request(&[0x98, 0x0e]), Some(PartnerQuery::Revision)); // MessageID 7
-        assert_eq!(
-            query_request(&[0x86, 0x92, 2, 0x80, 0, 0]),
-            Some(PartnerQuery::ManufacturerInfo)
-        );
-        for bad in [
-            &[0x91u8, 0x01][..],
-            &[0x51, 0x00],
-            &[0x98, 0x00, 0, 0],
-            &[0x91],
-            &[0x86, 0x92, 2, 0x80, 1, 0],
-            &[0x86, 0x92, 2, 0x00, 0, 0],
-            &[0xb1, 0x00],
-            &[0x94, 0x00],
-        ] {
-            assert_eq!(query_request(bad), None, "{bad:02x?}");
-        }
-    }
-
-    #[test]
-    fn answers_are_framed_exactly() {
-        use PartnerQuery::*;
-        let sce = |size: usize| chunk(0xf1a1, &std::vec![1; size]);
-        assert_eq!(
-            query_answer(SourceCapabilitiesExtended, &sce(25)),
-            Reply::Answer
-        );
-        assert_eq!(
-            query_answer(SourceCapabilitiesExtended, &sce(24)),
-            Reply::Answer
-        );
-        assert_eq!(
-            query_answer(SourceCapabilitiesExtended, &sce(26)),
-            Reply::Answer
-        );
-        let mut reserved = sce(25);
-        reserved[3] |= 0x02; // Extended Header bit 9
-        assert_eq!(
-            query_answer(SourceCapabilitiesExtended, &reserved),
-            Reply::Answer
-        );
-        let mut malformed = std::vec![chunk(0xe1a1, &[1; 23])];
-        let mut unchunked = sce(25);
-        unchunked[3] &= !0x80;
-        let mut request = sce(25);
-        request[3] |= 0x04;
-        let mut second = sce(25);
-        second[3] |= 0x08;
-        let mut pd2 = sce(25);
-        pd2[0] = (pd2[0] & !0xc0) | 0x40;
-        malformed.extend([unchunked, request, second, pd2, sce(25)[..29].to_vec()]);
-        for frame in malformed {
-            assert_eq!(
-                query_answer(SourceCapabilitiesExtended, &frame),
-                Reply::Malformed,
-                "{frame:02x?}"
-            );
-        }
-        let info = |text: &[u8]| {
-            chunk(
-                0x8007 | ((2 + text.len() as u16).div_ceil(4) << 12) | 0x1a0,
-                text,
-            )
-        };
-        assert_eq!(
-            query_answer(ManufacturerInfo, &info(b"\x34\x12\x78\x56ACME\0")),
-            Reply::Answer
-        );
-        assert_eq!(
-            query_answer(ManufacturerInfo, &info(&[0; 4])),
-            Reply::Answer
-        );
-        assert_eq!(
-            query_answer(ManufacturerInfo, &info(&[0; 3])),
-            Reply::Malformed
-        );
-        assert_eq!(query_answer(ManufacturerInfo, &sce(25)), Reply::Other);
-        assert_eq!(
-            query_answer(Revision, &[0xac, 0x13, 0, 0, 0x18, 0x31]),
-            Reply::Answer
-        );
-        assert_eq!(
-            query_answer(Revision, &[0xac, 0x23, 0, 0, 0x18, 0x31, 0, 0, 0, 0]),
-            Reply::Malformed
-        );
-        assert_eq!(
-            query_answer(Revision, &[0x6c, 0x13, 0, 0, 0x18, 0x31]),
-            Reply::Malformed
-        );
-        assert_eq!(query_answer(Revision, &[0xac, 0x03]), Reply::Other); // Wait
-        for query in QUERIES {
-            assert_eq!(query_answer(query, &[0xb0, 0x03]), Reply::NotSupported);
-            assert_eq!(query_answer(query, &[0x70, 0x03]), Reply::Malformed); // PD2 Not_Supported
-            assert_eq!(query_answer(query, &[0xa3, 0x03]), Reply::Other); // Accept
-        }
     }
 }

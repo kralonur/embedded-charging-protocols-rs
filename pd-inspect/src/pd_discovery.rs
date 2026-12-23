@@ -2,13 +2,12 @@
 //! The caller owns power/safety gates, one transport/FIFO, storage and results.
 //! Transport errors/cancellation never authorize cleanup, retries or escalation.
 use crate::{
-    pd_cable,
+    pd_cable::{self, CableReport, CableStatus},
     pd_cable_modes::{Discovery, Extended, Modes, Status, Sync},
     pd_rx::{self, Frame, Sop},
     pd_svids::Store,
 };
 use core::future::Future;
-use usbpd_traits::{CableReport, CableStatus};
 
 // PD3 Cable Plug Soft_Reset: Control type 13, revision 2, MessageID 0 (Tables 6.2, 6.4).
 const CABLE_SOFT_RESET: [u8; 2] = [0x8d, 0];
@@ -454,13 +453,10 @@ pub fn begin<T: Transport>(
 /// The sole initial SOP'' reset is synchronization, never error recovery.
 pub async fn inspect<T: Transport>(
     t: &mut T,
-    next_id: u8,
-    last_id: Option<u8>,
     requested_mode: Option<u16>,
     previous_report: Option<CableReport>,
 ) -> Result<CableReport, T::Error> {
-    // MessageID is a three-bit field, bits 11..9 of the Message Header (Table 6.2).
-    if next_id > 7 || last_id.is_some_and(|id| id > 7) || t.phase() != Phase::Identity {
+    if t.phase() != Phase::Identity {
         return Err(T::fault(Fault::Request));
     }
     if let Some(svid) = requested_mode
@@ -475,8 +471,6 @@ pub async fn inspect<T: Transport>(
         objects: [0; pd_cable::MAX_DATA_OBJECTS],
         count: 0,
         revision: 0,
-        next_tx_id: next_id,
-        last_rx_id: last_id,
     };
     let accepted = match synchronize(t).await? {
         Ok(revision) => {

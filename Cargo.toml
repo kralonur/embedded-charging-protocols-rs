@@ -1,11 +1,8 @@
 [workspace]
-members = ["pd-protocol", "qc-protocol", "single-wire-protocols"]
+members = ["pd-inspect", "qc-protocol", "single-wire-protocols"]
 resolver = "3"
 
 [workspace.dependencies]
 crc = "3.4.0"
+pd-message = { git = "https://github.com/kralonur/pd-stack-rs", rev = "22249645f967d7de43a4f338c81746d88b43fa1a" }
 thiserror = "2.0.21"
-# Sink and partner discovery require the fork's policy and cable hooks.
-# Direct pins keep the engine and adapters on one Driver trait identity.
-usbpd = { git = "https://github.com/kralonur/usbpd", rev = "599547121e8ca0eee1ba776de86ede92dcee4a4f" }
-usbpd-traits = { git = "https://github.com/kralonur/usbpd", rev = "599547121e8ca0eee1ba776de86ede92dcee4a4f" }

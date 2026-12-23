@@ -1,4 +1,4 @@
-use pd_protocol::pd_cable::{CableKind, Error, Layout, Response, decode_pd2, decode_pd3};
+use pd_inspect::pd_cable::{CableKind, Error, Layout, Response, decode_pd2, decode_pd3};
 
 const ACK: u32 = 0xff00_a841;
 fn passive() -> [u32; 5] {
