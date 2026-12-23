@@ -1,5 +1,5 @@
 [package]
-name = "pd-protocol"
+name = "pd-inspect"
 version = "0.1.0"
 edition = "2024"
 description = "Allocation-free USB PD packet, charger and cable inspection with caller-owned transport."

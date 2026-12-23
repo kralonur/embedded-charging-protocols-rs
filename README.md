@@ -8,13 +8,13 @@ hardware registers, GPIOs, ADC measurements or storage: the physical transport
 the caller.
 
 > **Note:** Quick Charge 2.0 and 3.0 (`qc-protocol`) and USB Power Delivery
-> inspection (`pd-protocol`) are implemented, with SCP, FCP and Samsung AFC adapter
+> inspection (`pd-inspect`) are implemented, with SCP, FCP and Samsung AFC adapter
 > identification and output control (`single-wire-protocols`). Review the
 > implementation and validate it on your hardware before relying on it.
 
 ## Features
 
-The `pd-protocol` crate (`pd-protocol/`) reads and explains USB PD traffic. It
+The `pd-inspect` crate (`pd-inspect/`) reads and explains USB PD traffic. It
 negotiates nothing; [`pd-stack-rs`](https://github.com/kralonur/pd-stack-rs) is
 a full sink and source stack.
 

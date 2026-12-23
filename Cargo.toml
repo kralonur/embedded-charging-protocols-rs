@@ -1,5 +1,5 @@
 [workspace]
-members = ["pd-protocol", "qc-protocol", "single-wire-protocols"]
+members = ["pd-inspect", "qc-protocol", "single-wire-protocols"]
 resolver = "3"
 
 [workspace.dependencies]

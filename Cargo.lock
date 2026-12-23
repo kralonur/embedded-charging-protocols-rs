@@ -18,18 +18,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
 
 [[package]]
+name = "pd-inspect"
+version = "0.1.0"
+dependencies = [
+ "pd-message",
+]
+
+[[package]]
 name = "pd-message"
 version = "0.1.0"
 source = "git+https://github.com/kralonur/pd-stack-rs?rev=22249645f967d7de43a4f338c81746d88b43fa1a#22249645f967d7de43a4f338c81746d88b43fa1a"
 dependencies = [
  "thiserror",
-]
-
-[[package]]
-name = "pd-protocol"
-version = "0.1.0"
-dependencies = [
- "pd-message",
 ]
 
 [[package]]

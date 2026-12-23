@@ -1,5 +1,5 @@
 //! Cable discovery over a scripted transport, and receive framing.
-use pd_protocol::{
+use pd_inspect::{
     pd_cable::{CableReport, CableStatus},
     pd_cable_modes::{Discovery, Status, Sync},
     pd_discovery::{self, Fault, Phase, Transport},
