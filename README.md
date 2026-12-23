@@ -7,44 +7,29 @@ hardware registers, GPIOs, ADC measurements or storage: the physical transport
 (PHY adapter), clocks and timers, operating limits and safety policy belong to
 the caller.
 
-> **Note:** USB Power Delivery (`pd-protocol`) and Quick Charge 2.0 and 3.0
-> (`qc-protocol`) are implemented, with SCP, FCP and Samsung AFC adapter
+> **Note:** Quick Charge 2.0 and 3.0 (`qc-protocol`) and USB Power Delivery
+> inspection (`pd-protocol`) are implemented, with SCP, FCP and Samsung AFC adapter
 > identification and output control (`single-wire-protocols`). Review the
 > implementation and validate it on your hardware before relying on it.
 
 ## Features
 
-The `pd-protocol` crate (`pd-protocol/`) provides a USB PD sink engine and
-packet inspector:
+The `pd-protocol` crate (`pd-protocol/`) reads and explains USB PD traffic. It
+negotiates nothing; [`pd-stack-rs`](https://github.com/kralonur/pd-stack-rs) is
+a full sink and source stack.
 
-- **Guarded SPR sink negotiation:** fixed, PPS (Programmable Power Supply)
-  and, when the caller turns it on, SPR AVS (Adjustable Voltage Supply)
-  Standard Power Range negotiation (up to 20 V fixed, 21 V PPS, 9-20 V AVS,
-  100 W).
-- **Source information:** extended capabilities, revision, manufacturer,
+- **Packet inspection:** checks framing and CRC of received SOP, SOP' and SOP''
+  messages. Extended messages are opt-in and never assembled from Chunks.
+- **Passive bus sniffing:** labels and fixed-width text for messages, requests
+  and power data objects, for diagnostic displays and logging.
+- **Charger information:** decodes extended capabilities, revision, manufacturer,
   source info and status, and, for a battery-powered source, its battery's
-  capacity and charge.
-- **Explicit partner port scan:** reads a DRP source's sink PDOs and PD3 SOP
-  identity while remaining a sink at fixed 5 V; retains bounded raw objects
-  and terminal outcomes without role swaps or cable/VCONN changes.
-- **EPR offer on request:** asks an EPR-capable source for its EPR offer and
-  collects the answer without changing the contract.
-- **Opt-in EPR sink sessions:** caller-bounded fixed and AVS requests, explicit
-  confirmation, entry failure reporting, keep-alive and exit through an SPR
-  contract. Cable qualification and electrical protection remain caller duties.
-- **Session safety guards:** independent validation of incoming framing and
-  of outgoing requests against the Source Capabilities. Handles SOP
-  `Soft_Reset` recovery and the mandatory `Hard_Reset` boundaries without
-  uncontrolled retry loops.
-- **Cable discovery and inspection:** decodes SOP' and SOP'' structured VDMs,
-  passive and active cable identities, e-marker ratings (current, voltage,
-  USB speed), and SVID and mode discovery.
-- **Passive bus sniffing:** non-intrusive decoding and classification of PD
-  traffic for diagnostic displays and logging.
-- **Caller-supplied policy:** settle delays, status query intervals, retry
-  limits, device identity facts and electrical limits come from the `Limits`
-  and `Transport` traits; the library assumes no hidden timing or hardware
-  ratings.
+  capacity and charge. Every value is the source's claim, not a measurement.
+- **Partner identity:** decodes the SOP identity of a port partner, with its UFP
+  and DFP capabilities. Absent objects are never invented.
+- **Cable discovery:** asks SOP' and SOP'' over a caller-owned transport and
+  decodes passive and active cable identities, e-marker ratings (current,
+  voltage, USB speed), SVIDs, modes, manufacturer and status.
 
 The `qc-protocol` crate (`qc-protocol/`) provides the Quick Charge 2.0 and
 3.0 sink side, and reads requests another device drives:
@@ -116,18 +101,12 @@ request/control errors, and `sniff` provides passive SCP/FCP decoding.
   `qc-protocol/src/lines.rs`. They give no
   device-side pulse widths, so the crate picks one inside the charger's
   filter limits.
-- **Sink only:** no source role, and no power role, data role or VCONN swap.
-- **EPR is disabled by default:** callers must enable it, supply truthful
-  limits and implement native message authorization and safe reset handling.
-- **No PHY included:** the caller implements `usbpd-traits` for its PD
-  controller and supplies clocks, limits and policy.
+- **No PHY included:** the caller implements the transport traits for its
+  controller and supplies clocks, deadlines, limits and safety policy. Cable
+  discovery expects a stable fixed 5 V contract.
 
 ## Documentation
 
-- [Caller policy](docs/policy.md): what `Limits` and `SESSION_POLICY` supply.
-- [SOP soft reset contract](docs/PD-SOFT-RESET.md).
-- [Hard reset boundary](docs/PD-HARD-RESET.md).
-- [USB PD pin review](docs/usbpd-review.md): the reviewed `usbpd` revision.
 - [SCP, FCP and AFC caller contract](docs/single-wire.md): entry, transport timing, output
   sessions and passive decoding.
 
@@ -135,8 +114,7 @@ request/control errors, and `sniff` provides passive SCP/FCP decoding.
 
 - Current stable Rust toolchain, Rust 2024 edition, Cargo resolver 3.
 - `no_std` across all members, with no heap allocation.
-- `usbpd` and `usbpd-traits` are pinned to a reviewed Git revision in
-  `Cargo.toml`; no local checkouts or crates.io patches are needed.
+- `usbpd` is pinned to a Git revision in `Cargo.toml`.
 
 ```sh
 cargo fmt --all -- --check

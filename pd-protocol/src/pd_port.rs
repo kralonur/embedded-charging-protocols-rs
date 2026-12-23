@@ -1,37 +1,17 @@
 //! Bounded SOP partner discovery. Raw objects are retained; absent identity
 //! VDOs never acquire default values. No power, data or VCONN role changes.
-use crate::pd_constants::MAX_OBJECTS;
+use crate::{
+    pd_cable::{DISCOVER_IDENTITY, USB_IF_SVID},
+    pd_cable_modes::{Status, response},
+    pd_constants::MAX_OBJECTS,
+};
 use usbpd::protocol_layer::message::data::{
     sink_capabilities::{FixedSupply, SinkPowerDataObject, parse_raw_pdo},
     vendor_defined::UFPTypeVDO,
 };
 
-/// PD SID, Structured VDM 2.1, initiator Discover Identity (Table 6.33).
-pub(crate) const DISCOVER_IDENTITY: u32 = 0xff00_a801;
-/// SVDM 2.1, the highest version this port supports, as VDM Header bits 14..11.
-const SVDM_VERSION_MAX: u32 = DISCOVER_IDENTITY & 0x7800;
-
-/// The SVDM version as VDM Header bits 14..11 (Table 6.33): SVDM 1.0 is 0, its
-/// minor field not defined; an Invalid major 10b/11b is read as 2.x.
-fn svdm_version(vdm: u32) -> u32 {
-    if (vdm >> 13) & 3 == 0 {
-        0
-    } else {
-        0x2000 | vdm & 0x1800
-    }
-}
-
-/// The NAK reply to a received Structured VDM request (Table 7.2), with its SVID
-/// (section 8.6), at the received version capped at SVDM 2.1
-/// (section 8.5.1); reserved bit 5 is sent as zero. `None` for responses and
-/// Attention (command 6), which get no reply (Table 8.1).
-pub fn svdm_nak(vdm: u32) -> Option<u32> {
-    // Bit 15 Structured; bits 7..6 Command Type: 00b REQ, 10b NAK.
-    if vdm & 0x8000 == 0 || (vdm >> 6) & 3 != 0 || vdm & 0x1f == 6 {
-        return None;
-    }
-    Some(vdm & !(0x7800 | 0x20) | svdm_version(vdm).min(SVDM_VERSION_MAX) | 0x80)
-}
+// VDM header and the three identity VDOs that every SOP ACK has (Figure 6.5).
+const MIN_IDENTITY_OBJECTS: usize = 4;
 
 /// Exactly the objects received in one message, including a VDM header if present.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,7 +52,8 @@ pub struct Identity(Objects);
 impl Identity {
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let objects = Objects::decode(bytes)?;
-        (identity_reply(objects.as_slice()) == Some(IdentityReply::Ack)).then_some(Self(objects))
+        let ack = response(objects.as_slice(), USB_IF_SVID, DISCOVER_IDENTITY) == Some(Status::Ack);
+        (ack && objects.as_slice().len() >= MIN_IDENTITY_OBJECTS).then_some(Self(objects))
     }
     pub fn objects(&self) -> &[u32] {
         self.0.as_slice()
@@ -181,35 +162,6 @@ pub struct Dfp {
     /// Bits 0, 1, 2: USB 2.0, USB 3.2 and USB4 host capability respectively.
     pub usb_capabilities: u8,
     pub port_number: u8,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum IdentityReply {
-    Ack,
-    Nak,
-    Busy,
-}
-
-/// A Discover Identity response, not a request, another SVID or command, or an
-/// Unstructured VDM (Table 6.32).
-pub(crate) fn is_identity_response(vdm: u32) -> bool {
-    vdm >> 16 == 0xff00 && vdm & 0x8000 != 0 && vdm & 0x1f == 1 && (vdm >> 6) & 3 != 0
-}
-
-/// Table 6.33: a Discover Identity response at SVDM 1.0/2.0/2.1; Object Position
-/// and reserved bit 5 are ignored. ACK includes the three mandatory identity VDOs;
-/// NAK/BUSY have no VDOs.
-pub(crate) fn identity_reply(objects: &[u32]) -> Option<IdentityReply> {
-    let raw = *objects.first()?;
-    if !is_identity_response(raw) || svdm_version(raw) > SVDM_VERSION_MAX {
-        return None;
-    }
-    match ((raw >> 6) & 3, objects.len()) {
-        (1, 4..=MAX_OBJECTS) => Some(IdentityReply::Ack),
-        (2, 1) => Some(IdentityReply::Nak),
-        (3, 1) => Some(IdentityReply::Busy),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

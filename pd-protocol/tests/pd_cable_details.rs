@@ -19,8 +19,6 @@ fn report(active: bool) -> CableReport {
         ],
         count: if active { 7 } else { 5 },
         revision: 2,
-        next_tx_id: 1,
-        last_rx_id: Some(2),
     }
 }
 
