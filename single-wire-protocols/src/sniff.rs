@@ -24,7 +24,7 @@ const SCP_START: u8 = 0x90;
 /// is off by at most this much. Implementation choice: one active-PHY
 /// sample period, covering the capturing side's interrupt latency.
 const JITTER_US: u32 = 8;
-/// Pings in µs: Table B.4 `Tp-MR`, widened by the jitter.
+/// Pings in µs: the active PHY's limits, widened by the jitter.
 const PING_MIN: u32 = PING_MIN_US - JITTER_US;
 const PING_MAX: u32 = PING_MAX_US + JITTER_US;
 /// A sync pulse lasts at least Table B.4 `Tb/4-MR` (36 µs), less jitter.

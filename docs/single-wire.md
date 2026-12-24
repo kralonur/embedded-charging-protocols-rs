@@ -10,11 +10,14 @@ the output measurement and every decision to keep or end an output.
 ## Entry
 
 Before the first read the caller completes BC1.2 entry (D+ held at 0.6 V
-until the charger opens its D+/D− short and D− falls), then raises D+ to the SCP
-detection level, 2.6–3.0 V (Appendix B, Table B.2), and waits the 40–80 ms
-`Tvdp_src_on` (Table B.4). It checks both line levels and that VBUS is still
-at 5 V before reading. FCP uses the same entry. AFC keeps D+ at 0.6 V after
-BC1.2 entry instead of raising it. AFC uses its explicit reset pulse on
+until the charger opens its D+/D− short and D− falls) and keeps D+ there, for
+SCP and FCP as for AFC. It waits about 80 ms, then checks both line levels and
+that VBUS is still at 5 V before reading. Huawei's `sc8545_protocol.c` does the
+same. The draft also lists an SCP detection level of 2.6–3.0 V (Appendix B,
+Table B.2). Use it only for a charger that does not answer at 0.6 V: it is a
+Quick Charge "high", and it needs the 40–80 ms `Tvdp_src_on` (Table B.4) to
+settle. Keep the level the charger answered at for the whole session, since
+its D+ protection watches that line. AFC uses its explicit reset pulse on
 shutdown; releasing D+ alone is not assumed to restore its default output.
 
 ## Transport
@@ -29,6 +32,9 @@ shutdown; releasing D+ alone is not assumed to restore its default output.
   waits at least the given time.
 - A read takes about 30 ms and must not be preempted for more than a few µs.
   Damaged or unanswered reads get up to three attempts, 100 UI apart.
+- A charger's bit time may be 23% off the nominal 160 µs (Table B.4 `TUI-R`).
+  It is measured from the charger's ping, which must fit the same range, and
+  the charger gets 8 nominal UI to start its ping or reply.
 
 ## Detection
 

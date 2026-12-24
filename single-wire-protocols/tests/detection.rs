@@ -34,7 +34,11 @@ struct Source {
     reject_write: bool,
     corrupt_readback: bool,
     damaged_write_acks: usize,
-    sync_us: u64,
+    /// Its sync pulses, high and low.
+    sync_us: (u64, u64),
+    /// Its own bit time, and the time from the released bus to its ping.
+    ui: u64,
+    delay: u64,
 }
 
 impl Source {
@@ -57,7 +61,9 @@ impl Source {
             reject_write: false,
             corrupt_readback: false,
             damaged_write_acks: 0,
-            sync_us: Q,
+            sync_us: (Q, Q),
+            ui: UI,
+            delay: UI,
         }
     }
 
@@ -66,14 +72,15 @@ impl Source {
         if self.silent {
             return;
         }
-        let mut at = self.now + UI;
+        let ui = self.ui;
+        let mut at = self.now + self.delay;
         self.edges.push((at, true));
-        at += 16 * UI;
+        at += 16 * ui;
         self.edges.push((at, false));
         if self.pings % 3 != 2 {
             return;
         }
-        at += 3 * UI;
+        at += 3 * ui;
         let reply = if let Some(registers) = &mut self.registers {
             let packet: Vec<u8> = self.read_bits[self.command_start + 1..]
                 .as_chunks::<9>()
@@ -125,30 +132,37 @@ impl Source {
             sync(&mut self.edges, &mut at, previous, next, self.sync_us);
             for bit in (0..8).rev() {
                 self.edges.push((at, byte & (1 << bit) != 0));
-                at += UI;
+                at += ui;
             }
             previous = byte.count_ones().is_multiple_of(2);
             if matches!(reply, Reply::BadParity) && index == 0 {
                 previous = !previous;
             }
             self.edges.push((at, previous));
-            at += UI;
+            at += ui;
         }
         sync(&mut self.edges, &mut at, previous, true, self.sync_us);
         self.edges.push((at, true));
-        at += 16 * UI;
+        at += 16 * ui;
         self.edges.push((at, false));
     }
 }
 
-fn sync(edges: &mut Vec<(u64, bool)>, at: &mut u64, previous: bool, next: bool, q: u64) {
+fn sync(
+    edges: &mut Vec<(u64, bool)>,
+    at: &mut u64,
+    previous: bool,
+    next: bool,
+    (high_us, low_us): (u64, u64),
+) {
+    let width = |high| if high { high_us } else { low_us };
     for high in [!previous, previous] {
         edges.push((*at, high));
-        *at += q;
+        *at += width(high);
     }
     if previous == next {
         edges.push((*at, !previous));
-        *at += q;
+        *at += width(!previous);
     }
 }
 
@@ -175,7 +189,7 @@ impl Transport for Source {
             && self
                 .edges
                 .last()
-                .is_some_and(|(at, _)| self.now >= *at && self.now < *at + UI)
+                .is_some_and(|(at, _)| self.now >= *at && self.now < *at + self.ui)
         {
             self.contention = true;
         }
@@ -589,12 +603,13 @@ fn activation_keeps_the_chargers_dp_protection_bit() {
 fn short_charger_syncs_decode() {
     use single_wire_protocols::scp::control::{Output, Session};
     let adapter = controlled_adapter();
-    for sync_us in [24, 30, 44] {
+    // The last two are pulses that slow edges make uneven.
+    for sync_us in [(24, 24), (30, 30), (44, 44), (30, 50), (55, 25)] {
         let mut source = controlled_source();
         source.sync_us = sync_us;
         let mut session =
             Session::start(adapter, Output::new(adapter, 9_000, 1_000).unwrap()).unwrap();
-        assert_eq!(run(&mut session, &mut source), Ok(()), "{sync_us} µs");
+        assert_eq!(run(&mut session, &mut source), Ok(()), "{sync_us:?} µs");
     }
 }
 
@@ -615,4 +630,28 @@ fn damaged_write_acknowledgement_is_retried() {
         .count();
     assert_eq!(control_writes, 3);
     assert_eq!(source.registers.unwrap()[0xa0], 0xc1);
+}
+
+// Table B.3: a charger's UI is 144–176 µs, and receivers tolerate 23%
+// (`TUI-R`). It may also use its whole 5 UI response window, on that clock;
+// one UI of it has passed when the bus is released.
+#[test]
+fn chargers_with_another_clock_are_detected() {
+    for ui in [124, 135, 144, 150, 170, 176, 185, 196] {
+        for delay in [ui / 2, 5 * ui - UI] {
+            let mut source = Source::new([Reply::Ack(0x10)]);
+            (source.ui, source.delay) = (ui, delay);
+            source.sync_us = (ui / 4, ui / 4);
+            assert!(detect(&mut source).is_ok(), "SCP, UI {ui}, after {delay}");
+            assert!(!source.contention);
+
+            let mut source = fcp_source();
+            (source.ui, source.delay) = (ui, delay);
+            source.sync_us = (ui / 4, ui / 4);
+            assert!(
+                fcp_detect(&mut source).is_ok(),
+                "FCP, UI {ui}, after {delay}"
+            );
+        }
+    }
 }

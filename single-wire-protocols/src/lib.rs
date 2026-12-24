@@ -21,8 +21,9 @@ mod wire;
 /// Nominal bit duration in µs (Appendix B, Table B.4; see [`scp`]).
 pub const UI_US: u32 = 160;
 
-/// Exclusive bidirectional digital data line. The PHY holds D+ at the SCP/FCP
-/// detection level, or at 0.6 V for AFC, and maps logical data onto D−.
+/// Exclusive bidirectional digital data line, mapped onto D−. The PHY keeps D+
+/// at BC1.2's 0.6 V, as Huawei's `sc8545_protocol.c` (see [`scp`]) does while
+/// it pings. Some chargers may need Table B.2's 2.6–3.0 V for SCP and FCP.
 /// Clocks must be monotonic; drive/sample operations must be bounded and
 /// fast enough to resolve 40 µs sync.
 pub trait Transport {

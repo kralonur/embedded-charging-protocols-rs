@@ -36,15 +36,20 @@ const ACK_LEN: usize = 3;
 const NACK_LEN: usize = 2;
 /// Ping length in UI: Table B.4 `Tp-MT/16/Tb-MT`.
 pub(super) const PING_UI: u32 = 16;
-/// Charger ping response window and the wait before declaring a failure,
-/// in UI (Figure B.6 and Table B.4 `Twait_f`).
-const RESPONSE_UI: u32 = 5;
+/// Wait in UI for a charger ping or reply before declaring a failure. Table
+/// B.4 `Twait_f` asks for at least 5; a charger may use all of them on its
+/// own clock, up to [`UI_TOLERANCE_PERCENT`] slower than this one.
+const RESPONSE_UI: u32 = 8;
 /// Idle UI after the closing ping exchange, within Table B.4's 1–5 UI
 /// transaction interval `Twait`.
 const SETTLE_UI: u32 = 4;
-/// Received ping duration in µs (Table B.4 `Tp-MR`).
-pub(super) const PING_MIN_US: u32 = 2_304;
-pub(super) const PING_MAX_US: u32 = 2_816;
+/// Received UI tolerance (Table B.4 `TUI-R`). `Tp-MR` allows a ping only
+/// 10%, which leaves nothing for the edges and sampling of a charger at that
+/// limit: its ping was rejected although every bit after it could be read.
+const UI_TOLERANCE_PERCENT: u32 = 23;
+/// Received ping duration in µs, with that tolerance.
+pub(super) const PING_MIN_US: u32 = PING_UI * UI_US * (100 - UI_TOLERANCE_PERCENT) / 100;
+pub(super) const PING_MAX_US: u32 = PING_UI * UI_US * (100 + UI_TOLERANCE_PERCENT) / 100;
 /// Transmit timing may run 10% long: Table B.4 `Tb-MT` 144–176 µs,
 /// `Tb/4-MT` 36–44 µs and `Tp-MT` 2304–2816 µs around the nominal value.
 /// Overhead may stretch a ping, never a sync by more than 4 µs.
@@ -64,7 +69,8 @@ const POLL_US: u32 = 1;
 const ATTEMPTS: u32 = 3;
 /// Released-bus UI before another attempt. Longer than the most a failed
 /// read can leave the charger sending: ping, low UI, three bytes with sync
-/// (9¾ UI each), end sync, ping and low UI, about 64 UI.
+/// (9¾ UI each), end sync, ping and low UI, about 64 UI of a clock that may
+/// be 23% slower.
 pub(super) const RECOVERY_UI: u32 = 100;
 
 /// Read one register, retrying damaged or unanswered transactions.
@@ -260,26 +266,26 @@ fn sync<T: Transport>(phy: &mut T, previous: bool, next: bool) -> Result<(), Err
 /// Decode a two or three ¼-UI sync and return where the next bit starts
 /// and its level. The level half a UI after the third edge tells a long
 /// first bit apart from a third sync pulse; a third pulse is assumed as
-/// long as the measured second, so short pulses do not shift the bit grid.
+/// long as the measured first, which has the same level: slow edges make
+/// the high and the low pulses differ. Any pulse under half a UI is a sync.
 fn receive_sync<T: Transport>(
     phy: &mut T,
     previous: bool,
     ui: u32,
 ) -> Result<(u32, bool), Error<T::Error>> {
-    let quarter = ui / 4;
     let first = wait_level(phy, !previous, phy.now_us() + RESPONSE_UI * ui)?;
-    let second = wait_level(phy, previous, first + quarter + SAMPLE_MAX_US)?;
+    let second = wait_level(phy, previous, first + ui / 2)?;
     if second - first < SYNC_MIN_US {
         return Err(Error::Framing);
     }
-    let third = wait_level(phy, !previous, second + quarter + SAMPLE_MAX_US)?;
+    let third = wait_level(phy, !previous, second + ui / 2)?;
     if third - second < SYNC_MIN_US {
         return Err(Error::Framing);
     }
     wait_until(phy, third + ui / 2)?;
     let level = sample(phy)?;
     let start = if level == previous {
-        third + (third - second)
+        third + (second - first)
     } else {
         third
     };
