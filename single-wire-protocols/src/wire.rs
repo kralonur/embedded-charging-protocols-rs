@@ -43,7 +43,7 @@ const UI_MAX_US: u32 = 176;
 pub(super) const PING_MIN_US: u32 = PING_UI * UI_MIN_US;
 pub(super) const PING_MAX_US: u32 = PING_UI * UI_MAX_US;
 /// Figure B.6 and Table B.4 (Twait_f, Tsreq): wait through the end of
-/// five UI on the slowest clock, allowing one poll to observe the edge.
+/// five UI on the slowest clock, allowing for edge timestamp delay.
 const RESPONSE_US: u32 = 5 * UI_MAX_US + EDGE_US;
 /// Idle UI after the closing ping exchange, within Table B.4's 1–5 UI
 /// transaction interval `Twait`.
@@ -62,8 +62,11 @@ const SAMPLE_MAX_US: u32 = 8;
 const SYNC_MIN_US: u32 = UI_US / 8;
 /// Polling step in µs. Implementation choice for sub-sync edge timestamps.
 const POLL_US: u32 = 1;
-/// One edge can be observed up to one polling interval late, in µs.
-const EDGE_US: u32 = SAMPLE_MAX_US + POLL_US;
+/// Worst-case edge timestamp delay in µs: the level can change just
+/// after capture, before the old sample returns. Allow its remainder,
+/// the polling gap and the new sample. Only one edge can shorten or
+/// lengthen a measured width by this much.
+const EDGE_US: u32 = 2 * SAMPLE_MAX_US + POLL_US;
 /// Attempts per transaction. Huawei's `SC8545_SCP_RETRY_TIME` and Samsung's
 /// AFC `AFC_COMM_CNT` both make three attempts in total.
 const ATTEMPTS: u32 = 3;

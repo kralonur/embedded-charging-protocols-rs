@@ -24,7 +24,9 @@ struct Source {
     pings: usize,
     pending: bool,
     silent: bool,
-    slow: bool,
+    /// Time from releasing D− or sampling its level until the call returns.
+    release_us: u64,
+    sample_us: u64,
     read_bits: Vec<bool>,
     contention: bool,
     stretch_sync: bool,
@@ -51,7 +53,8 @@ impl Source {
             pings: 0,
             pending: false,
             silent: false,
-            slow: false,
+            release_us: 0,
+            sample_us: 0,
             read_bits: vec![],
             contention: false,
             stretch_sync: false,
@@ -197,18 +200,18 @@ impl Transport for Source {
         if high.is_none() && self.pending {
             self.pending = false;
             self.response();
+            self.now += self.release_us;
         }
         Ok(())
     }
     fn sample(&mut self) -> Result<bool, ()> {
-        if self.slow {
-            self.now += 9;
-        }
+        let captured = self.now;
+        self.now += self.sample_us;
         Ok(self
             .edges
             .iter()
             .rev()
-            .find(|(at, _)| *at <= self.now)
+            .find(|(at, _)| *at <= captured)
             .is_some_and(|(_, high)| *high))
     }
     fn now_us(&self) -> u32 {
@@ -370,7 +373,7 @@ fn absent_or_slow_transport_fails_bounded_and_releases() {
     // Three unanswered pings (about 3.5 ms each) and two 16 ms recovery gaps.
     assert!(source.now < 48_000);
     let mut source = Source::new([]);
-    source.slow = true;
+    source.sample_us = 9;
     assert_eq!(detect(&mut source), Err(Error::Timing));
     assert_eq!(source.level, None);
     let mut source = Source::new([]);
@@ -637,7 +640,7 @@ fn damaged_write_acknowledgement_is_retried() {
 #[test]
 fn discovery_requires_a_complete_ping_and_does_not_send_a_command() {
     use single_wire_protocols::discovery_ping;
-    for ui in [124, 143, 144, 160, 176, 177, 196] {
+    for ui in [124, 142, 144, 160, 176, 178, 196] {
         let mut source = Source::new([]);
         source.ui = ui;
         source.delay = UI;
@@ -651,6 +654,16 @@ fn discovery_requires_a_complete_ping_and_does_not_send_a_command() {
         assert_eq!(source.level, None);
         assert_eq!(source.read_bits.len(), 1); // Only the active-low UI.
         assert!(source.commands.is_empty());
+    }
+    // A sampler can capture at entry and return 8 µs later. Vary the
+    // release latency across a whole poll at the latest legal start.
+    for release_us in 0..=8 {
+        let mut source = Source::new([]);
+        source.ui = 176;
+        source.delay = 5 * source.ui - UI;
+        source.release_us = release_us;
+        source.sample_us = 8;
+        assert_eq!(discovery_ping(&mut source), Ok(()));
     }
     let mut source = Source::new([]);
     source.silent = true;

@@ -41,7 +41,8 @@ reset pulse on shutdown; releasing D+ alone does not prove default output.
   Damaged or unanswered reads get up to three attempts, 100 UI apart.
 - Tables B.3/B.4 specify 144–176 µs per bit (UI) and 2304–2816 µs per
   16-UI ping. The 23% receiver clock tolerance is not a new pulse range.
-  Allow one poll of edge uncertainty, derive the clock from the ping, and
+  Allow up to 17 µs of timestamp uncertainty (two samples and the gap
+  between them), derive the clock from the ping, and
   wait through five UI on the slowest clock for a response (Figure B.6).
   The terminal requests the bus halfway into the 1–2 UI window (Figure B.12).
 
