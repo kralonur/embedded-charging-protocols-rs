@@ -24,7 +24,20 @@ waits 82 ms before each group of five and checks status after 10 ms per
 attempt. Its [header](https://github.com/Huawei-Dev/android_kernel_huawei_kirin970/blob/f99bc558da4d80203fe5a50143f244b27faab1d2/drivers/hwpower/cc_hardware_ic/switch_capacitor/sc8545/sc8545_protocol.h#L25-L30)
 limits discovery to 15 attempts. Stop on a valid ping, then use the
 protocol-specific detector: only checked register replies identify the
-protocol. Do not use this discovery sequence for AFC. AFC uses its own
+protocol.
+
+Alternatively, `scp::Detection::discover` and `fcp::Detection::discover`
+use the valid discovery reply as the opening ping of the first register
+read, sending the command after 1.5 measured UI. Each call makes one
+discovery attempt. Only `DiscoveryError::Ping` means discovery failed;
+`DiscoveryError::Read` means the link answered but identification failed.
+Read retries use fresh opening pings, never a cached clock. On the last
+attempt, `Timeout` indicates no opening ping, `ReplyPingTimeout` no ping
+after the command, `DataTimeout` incomplete response data and
+`FinalPingTimeout` no closing ping. Continue a successful discovery
+with `poll`; the first read alone is not an adapter.
+
+Do not use this discovery sequence for AFC. AFC uses its own
 reset pulse on shutdown; releasing D+ alone does not prove default output.
 
 ## Transport

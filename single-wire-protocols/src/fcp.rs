@@ -4,7 +4,7 @@
 //! <https://github.com/Huawei-Dev/android_kernel_huawei_kirin970/blob/f99bc558da4d80203fe5a50143f244b27faab1d2/drivers/hwpower/cc_protocol/adapter_protocol/adapter_protocol_fcp/adapter_protocol_fcp.c>.
 
 use crate::control::{ControlError, RequestError};
-use crate::{Error, Transport, wire};
+use crate::{DiscoveryError, Error, Transport, wire};
 
 /// `FCP_PROTOCOL_DISCRETE_CAPABILOTIES0`: the index of the highest output
 /// voltage register; the driver rejects values above 2 (5 V, 9 V, 12 V).
@@ -95,20 +95,39 @@ impl Detection {
         self.capability.is_some()
     }
 
-    pub fn poll<T: Transport>(&mut self, phy: &mut T) -> Result<Option<Adapter>, Error<T::Error>> {
-        let Some(capability) = self.capability else {
-            let capability = match wire::read_address(phy, CAPABILITIES) {
-                Err(Error::Nack) => {
-                    // A NACK is still an answer.
-                    self.capability = Some(0);
-                    return Err(Error::NotFcp);
-                }
-                result => result?,
-            };
-            self.capability = Some(capability);
-            if capability > MAX_CAPABILITY {
+    /// Try one discovery ping and use its response to start the first
+    /// register read immediately. Continue with [`Self::poll`] on success.
+    pub fn discover<T: Transport>(phy: &mut T) -> Result<Self, DiscoveryError<T::Error>> {
+        wire::discover(phy, |phy, ui| {
+            let mut detection = Self::new();
+            detection.read_first(phy, Some(ui))?;
+            Ok(detection)
+        })
+    }
+
+    fn read_first<T: Transport>(
+        &mut self,
+        phy: &mut T,
+        opening: Option<u32>,
+    ) -> Result<(), Error<T::Error>> {
+        let capability = match wire::read(phy, CAPABILITIES, opening) {
+            Err(Error::Nack) => {
+                // A NACK is still an answer.
+                self.capability = Some(0);
                 return Err(Error::NotFcp);
             }
+            result => result?,
+        };
+        self.capability = Some(capability);
+        if capability > MAX_CAPABILITY {
+            return Err(Error::NotFcp);
+        }
+        Ok(())
+    }
+
+    pub fn poll<T: Transport>(&mut self, phy: &mut T) -> Result<Option<Adapter>, Error<T::Error>> {
+        let Some(capability) = self.capability else {
+            self.read_first(phy, None)?;
             return Ok(None);
         };
         if self.len <= usize::from(capability) {

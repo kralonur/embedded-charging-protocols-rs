@@ -2,7 +2,7 @@
 //! pings, ¼-UI syncs, MSB-first bytes with odd parity, and CRC-8. AFC only
 //! shares the bounded physical timing helpers and retry policy.
 
-use crate::{Error, Transport, UI_US};
+use crate::{DiscoveryError, Error, Transport, UI_US};
 use crc::{Algorithm, Crc, NoTable};
 
 /// Appendix B.3.7.2 polynomial; zero-initialized, MSB-first CRC profile.
@@ -78,7 +78,35 @@ pub(super) const RECOVERY_UI: u32 = 100;
 /// Read one register, retrying damaged or unanswered transactions.
 /// D− is released after every attempt.
 pub(super) fn read_address<T: Transport>(phy: &mut T, register: u8) -> Result<u8, Error<T::Error>> {
-    retried(phy, |phy| attempt(phy, &[READ, register], true))
+    read(phy, register, None)
+}
+
+/// Reuse the measured opening ping only for the first attempt. After
+/// recovery, every retry needs its own fresh ping exchange.
+pub(super) fn read<T: Transport>(
+    phy: &mut T,
+    register: u8,
+    mut opening: Option<u32>,
+) -> Result<u8, Error<T::Error>> {
+    retried(phy, |phy| {
+        attempt(phy, &[READ, register], true, opening.take())
+    })
+}
+
+/// Run the first read in the same timing window as the discovery ping.
+/// An unanswered or malformed ping consumes just one discovery attempt.
+pub(super) fn discover<T: Transport, D>(
+    phy: &mut T,
+    first_read: impl FnOnce(&mut T, u32) -> Result<D, Error<T::Error>>,
+) -> Result<D, DiscoveryError<T::Error>> {
+    match exchange_ping(phy) {
+        Ok(ui) => first_read(phy, ui).map_err(DiscoveryError::Read),
+        Err(error) => {
+            phy.drive(None)
+                .map_err(|e| DiscoveryError::Ping(Error::Transport(e)))?;
+            Err(DiscoveryError::Ping(error))
+        }
+    }
 }
 
 pub(super) fn retried<T: Transport, R>(
@@ -105,9 +133,12 @@ pub(super) fn write<T: Transport>(
     value: &[u8],
 ) -> Result<(), Error<T::Error>> {
     match value {
-        [byte] => retried(phy, |phy| attempt(phy, &[WRITE, register, *byte], false)).map(|_| ()),
+        [byte] => retried(phy, |phy| {
+            attempt(phy, &[WRITE, register, *byte], false, None)
+        })
+        .map(|_| ()),
         [high, low] => retried(phy, |phy| {
-            attempt(phy, &[MULTI_WRITE, register, 2, *high, *low], false)
+            attempt(phy, &[MULTI_WRITE, register, 2, *high, *low], false, None)
         })
         .map(|_| ()),
         // All callers are internal and use one- or two-byte control registers.
@@ -115,13 +146,17 @@ pub(super) fn write<T: Transport>(
     }
 }
 
-fn attempt<T: Transport>(phy: &mut T, command: &[u8], read: bool) -> Result<u8, Error<T::Error>> {
+fn attempt<T: Transport>(
+    phy: &mut T,
+    command: &[u8],
+    read: bool,
+    opening: Option<u32>,
+) -> Result<u8, Error<T::Error>> {
     let packet = command
         .iter()
         .copied()
         .chain(core::iter::once(CRC.checksum(command)));
-    let result =
-        transaction(phy, packet, |phy, ui| receive(phy, ui, read)).and_then(|reply| reply.value());
+    let result = transaction(phy, packet, read, opening).and_then(|reply| reply.value());
     phy.drive(None).map_err(Error::Transport)?;
     result
 }
@@ -129,23 +164,34 @@ fn attempt<T: Transport>(phy: &mut T, command: &[u8], read: bool) -> Result<u8, 
 /// Figures B.18 and B.19: ping exchange, command, ping exchange, reply,
 /// ping exchange. A complete reply is checked only after the closing
 /// exchange, so a parity or CRC failure still leaves the bus idle.
-fn transaction<T: Transport, R>(
+fn transaction<T: Transport>(
     phy: &mut T,
     packet: impl IntoIterator<Item = u8>,
-    receive: impl FnOnce(&mut T, u32) -> Result<R, Error<T::Error>>,
-) -> Result<R, Error<T::Error>> {
-    let ui = exchange_ping(phy)?;
+    read: bool,
+    opening: Option<u32>,
+) -> Result<Reply, Error<T::Error>> {
+    let ui = match opening {
+        Some(ui) => ui,
+        None => exchange_ping(phy)?,
+    };
     // Use the middle of the 1–2 UI terminal request window (Figure
     // B.12), clear of the charger's driven-low UI even with edge jitter.
     phy.delay_us(ui + ui / 2);
     send(phy, packet)?;
-    let ui = exchange_ping(phy)?;
-    let reply = receive(phy, ui)?;
+    let ui = exchange_ping(phy).map_err(timeout_at(Error::ReplyPingTimeout))?;
+    let reply = receive(phy, ui, read).map_err(timeout_at(Error::DataTimeout))?;
     phy.delay_us(ui + ui / 2);
-    let ui = exchange_ping(phy)?;
+    let ui = exchange_ping(phy).map_err(timeout_at(Error::FinalPingTimeout))?;
     // Respect the charger's final active-low interval and idle settle.
     phy.delay_us(SETTLE_UI * ui);
     Ok(reply)
+}
+
+fn timeout_at<E>(stage: Error<E>) -> impl FnOnce(Error<E>) -> Error<E> {
+    |error| match error {
+        Error::Timeout => stage,
+        other => other,
+    }
 }
 
 /// Send the packet, ending with the sync that leads into the terminal ping

@@ -24,6 +24,10 @@ struct Source {
     pings: usize,
     pending: bool,
     silent: bool,
+    /// Ignore the opening, post-command or closing ping of every attempt.
+    skip_ping: Option<usize>,
+    skip_data: bool,
+    command_gap: Option<u64>,
     /// Time from releasing D− or sampling its level until the call returns.
     release_us: u64,
     sample_us: u64,
@@ -53,6 +57,9 @@ impl Source {
             pings: 0,
             pending: false,
             silent: false,
+            skip_ping: None,
+            skip_data: false,
+            command_gap: None,
             release_us: 0,
             sample_us: 0,
             read_bits: vec![],
@@ -72,7 +79,7 @@ impl Source {
 
     fn response(&mut self) {
         self.edges.clear();
-        if self.silent {
+        if self.silent || self.skip_ping == Some(self.pings % 3) {
             return;
         }
         let ui = self.ui;
@@ -80,7 +87,7 @@ impl Source {
         self.edges.push((at, true));
         at += 16 * ui;
         self.edges.push((at, false));
-        if self.pings % 3 != 2 {
+        if self.pings % 3 != 2 || self.skip_data {
             return;
         }
         at += 3 * ui;
@@ -195,6 +202,13 @@ impl Transport for Source {
                 .is_some_and(|(at, _)| self.now >= *at && self.now < *at + self.ui)
         {
             self.contention = true;
+        }
+        if self.pings == 1
+            && high.is_some()
+            && self.level.is_none()
+            && let Some(&(end, _)) = self.edges.last()
+        {
+            self.command_gap = Some(self.now - end);
         }
         self.level = high;
         if high.is_none() && self.pending {
@@ -670,6 +684,65 @@ fn discovery_requires_a_complete_ping_and_does_not_send_a_command() {
     assert_eq!(discovery_ping(&mut source), Err(Error::Timeout));
     assert_eq!(source.level, None);
     assert_eq!(source.pings, 1);
+}
+
+// A valid discovery response can open the first read, not identify a
+// protocol. Its clock sets the gap, and each retry needs a fresh ping.
+#[test]
+fn discovery_opens_exactly_one_checked_read() {
+    use single_wire_protocols::{DiscoveryError, fcp, scp};
+    for ui in [144, 160, 176] {
+        let mut source = Source::new([Reply::Ack(0xb8)]);
+        source.ui = ui;
+        source.sync_us = (ui / 4, ui / 4);
+        let mut scp = scp::Detection::discover(&mut source).unwrap();
+        assert_eq!(source.command_gap, Some(ui + ui / 2));
+        assert_eq!(source.pings, 3);
+        assert_eq!(scp.poll(&mut source).unwrap().unwrap().type0, Some(0xb8));
+        assert!(!source.contention);
+    }
+    let mut source = fcp_source();
+    let mut fcp = fcp::Detection::discover(&mut source).unwrap();
+    assert_eq!(source.commands, [[0x0c, 0x21]]);
+    assert_eq!(source.pings, 3);
+    loop {
+        if let Some(adapter) = fcp.poll(&mut source).unwrap() {
+            assert_eq!(adapter.levels(), [5_200, 9_000, 12_000]);
+            break;
+        }
+    }
+    let mut source = Source::new([Reply::BadCrc; 3]);
+    assert_eq!(
+        scp::Detection::discover(&mut source).unwrap_err(),
+        DiscoveryError::Read(Error::Crc)
+    );
+    assert_eq!(source.pings, 9);
+    assert!(!source.contention);
+    assert_eq!(source.level, None);
+}
+
+#[test]
+fn discovery_distinguishes_silence_from_a_failed_register_exchange() {
+    use single_wire_protocols::{
+        DiscoveryError::{Ping, Read},
+        fcp::Detection,
+    };
+    for (skip_ping, skip_data, expected) in [
+        (Some(1), false, Ping(Error::Timeout)),
+        (Some(2), false, Read(Error::ReplyPingTimeout)),
+        (None, true, Read(Error::DataTimeout)),
+        (Some(0), false, Read(Error::FinalPingTimeout)),
+    ] {
+        let mut source = Source::new([Reply::Ack(2); 3]);
+        source.skip_ping = skip_ping;
+        source.skip_data = skip_data;
+        assert_eq!(Detection::discover(&mut source).unwrap_err(), expected);
+        assert_eq!(source.level, None);
+        if matches!(expected, Ping(_)) {
+            assert_eq!(source.pings, 1);
+            assert_eq!(source.read_bits.len(), 1);
+        }
+    }
 }
 
 // The Table B.3 limits apply even at the end of Figure B.6's five-UI

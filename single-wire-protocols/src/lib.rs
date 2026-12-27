@@ -20,6 +20,16 @@ mod wire;
 
 pub use wire::discovery_ping;
 
+/// Only a failed opening ping is a reason to keep searching for a link.
+/// Once a complete ping was received, even a failed read ends discovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum DiscoveryError<E> {
+    #[error("discovery ping failed: {0}")]
+    Ping(Error<E>),
+    #[error("first register read failed: {0}")]
+    Read(Error<E>),
+}
+
 /// Nominal bit duration in µs (Appendix B, Table B.4; see [`scp`]).
 pub const UI_US: u32 = 160;
 
@@ -46,6 +56,12 @@ pub enum Error<E> {
     Timing,
     #[error("single-wire response timeout")]
     Timeout,
+    #[error("no ping after the register command")]
+    ReplyPingTimeout,
+    #[error("register response data timeout")]
+    DataTimeout,
+    #[error("no closing ping after the register response")]
+    FinalPingTimeout,
     #[error("single-wire response ping or sync is invalid")]
     Framing,
     #[error("single-wire response parity is invalid")]
@@ -69,7 +85,15 @@ impl<E> Error<E> {
     fn is_retryable(&self) -> bool {
         matches!(
             self,
-            Self::Timing | Self::Timeout | Self::Framing | Self::Parity | Self::Crc | Self::Ack
+            Self::Timing
+                | Self::Timeout
+                | Self::ReplyPingTimeout
+                | Self::DataTimeout
+                | Self::FinalPingTimeout
+                | Self::Framing
+                | Self::Parity
+                | Self::Crc
+                | Self::Ack
         )
     }
 }

@@ -22,7 +22,7 @@
 //! A ping alone is not SCP identification. Only a valid register response
 //! identifying a programmable adapter produces [`Adapter`].
 
-use crate::{Error, Transport, wire};
+use crate::{DiscoveryError, Error, Transport, wire};
 
 pub mod control;
 
@@ -173,6 +173,32 @@ impl Detection {
         self.next != Register::Type0
     }
 
+    /// Try one discovery ping and use its response to start the first
+    /// register read immediately. Continue with [`Self::poll`] on success.
+    pub fn discover<T: Transport>(phy: &mut T) -> Result<Self, DiscoveryError<T::Error>> {
+        wire::discover(phy, |phy, ui| {
+            let mut detection = Self::new();
+            detection.read_first(phy, Some(ui))?;
+            Ok(detection)
+        })
+    }
+
+    fn read_first<T: Transport>(
+        &mut self,
+        phy: &mut T,
+        opening: Option<u32>,
+    ) -> Result<(), Error<T::Error>> {
+        self.type0 = optional(wire::read(phy, Register::Type0 as u8, opening))?;
+        self.next = match self.type0.and_then(Modes::from_type0) {
+            Some(modes) => {
+                self.modes = modes;
+                Register::MinVout
+            }
+            None => Register::Type1,
+        };
+        Ok(())
+    }
+
     /// Read the next register: `Some` once the adapter is identified and
     /// its ratings are read or known to be unavailable.
     pub fn poll<T: Transport>(&mut self, phy: &mut T) -> Result<Option<Adapter>, Error<T::Error>> {
@@ -180,14 +206,8 @@ impl Detection {
         let cap = &mut self.cap;
         self.next = match register {
             Register::Type0 => {
-                self.type0 = read_optional(phy, register)?;
-                match self.type0.and_then(Modes::from_type0) {
-                    Some(modes) => {
-                        self.modes = modes;
-                        Register::MinVout
-                    }
-                    None => Register::Type1,
-                }
+                self.read_first(phy, None)?;
+                return Ok(None);
             }
             // Legacy identification: Type1 (`0x80`) flags type-B and
             // `LegacyType` (`0x81`) confirms it. A NACK of either is an
@@ -282,7 +302,11 @@ fn read_optional<T: Transport>(
     phy: &mut T,
     register: Register,
 ) -> Result<Option<u8>, Error<T::Error>> {
-    match wire::read_address(phy, register as u8) {
+    optional(wire::read_address(phy, register as u8))
+}
+
+fn optional<E>(result: Result<u8, Error<E>>) -> Result<Option<u8>, Error<E>> {
+    match result {
         Ok(value) => Ok(Some(value)),
         Err(Error::Nack) => Ok(None),
         Err(error) => Err(error),
