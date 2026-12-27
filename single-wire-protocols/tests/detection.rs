@@ -632,12 +632,38 @@ fn damaged_write_acknowledgement_is_retried() {
     assert_eq!(source.registers.unwrap()[0xa0], 0xc1);
 }
 
-// Table B.3: a charger's UI is 144–176 µs, and receivers tolerate 23%
-// (`TUI-R`). It may also use its whole 5 UI response window, on that clock;
-// one UI of it has passed when the bus is released.
+// Discovery precedes any register access. Table B.4 gives explicit ping
+// widths, not a ±23% allowance on each absolute pulse.
+#[test]
+fn discovery_requires_a_complete_ping_and_does_not_send_a_command() {
+    use single_wire_protocols::discovery_ping;
+    for ui in [124, 143, 144, 160, 176, 177, 196] {
+        let mut source = Source::new([]);
+        source.ui = ui;
+        source.delay = UI;
+        let result = discovery_ping(&mut source);
+        if (144..=176).contains(&ui) {
+            assert_eq!(result, Ok(()), "{ui} µs");
+        } else {
+            assert_eq!(result, Err(Error::Framing), "{ui} µs");
+        }
+        assert_eq!(source.pings, 1);
+        assert_eq!(source.level, None);
+        assert_eq!(source.read_bits.len(), 1); // Only the active-low UI.
+        assert!(source.commands.is_empty());
+    }
+    let mut source = Source::new([]);
+    source.silent = true;
+    assert_eq!(discovery_ping(&mut source), Err(Error::Timeout));
+    assert_eq!(source.level, None);
+    assert_eq!(source.pings, 1);
+}
+
+// The Table B.3 limits apply even at the end of Figure B.6's five-UI
+// response window. One terminal UI has elapsed when the bus is released.
 #[test]
 fn chargers_with_another_clock_are_detected() {
-    for ui in [124, 135, 144, 150, 170, 176, 185, 196] {
+    for ui in [144, 150, 160, 170, 176] {
         for delay in [ui / 2, 5 * ui - UI] {
             let mut source = Source::new([Reply::Ack(0x10)]);
             (source.ui, source.delay) = (ui, delay);
