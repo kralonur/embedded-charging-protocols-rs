@@ -46,6 +46,16 @@ pub trait Transport {
     fn now_us(&self) -> u32;
     /// Wait at least `us`, without yielding during a transaction.
     fn delay_us(&mut self, us: u32);
+
+    /// Optionally defer interrupts for one SCP/FCP transmit sync: two or
+    /// three quarter-UI pulses through the edge starting the bit or ping.
+    /// Run `send` once and restore normal timing even on an error.
+    fn with_tx_sync<R>(&mut self, send: impl FnOnce(&mut Self) -> R) -> R
+    where
+        Self: Sized,
+    {
+        send(self)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

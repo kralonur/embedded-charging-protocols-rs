@@ -62,6 +62,10 @@ reset pulse on shutdown; releasing D+ alone does not prove default output.
   physical edges separately: a software guard cannot see the exact transition
   inside a GPIO call. After a two-pulse sync the discriminator itself samples
   the first bit at its centre; three pulses still need a separate sample.
+- On preemptible hosts, implement `Transport::with_tx_sync` to guard the
+  two or three SCP/FCP sync pulses and the edge starting the first bit or
+  ping. The following bit or ping counts time spent servicing deferred
+  work. Never mask an entire transaction just to protect these edges.
 - `Error::is_timing()` distinguishes local failures from bad replies:
   `SlowSample` (input access), `LateSample` (missed receive deadline),
   `LongSync` (quarter UI), `LongPulse` (other driven intervals), or `Timing`

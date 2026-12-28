@@ -201,7 +201,7 @@ fn transaction<T: Transport>(
     // B.12), clear of the charger's driven-low UI even with edge jitter.
     phy.delay_us(ui + ui / 2);
     send(phy, packet)?;
-    let ui = exchange_ping(phy).map_err(timeout_at(Error::ReplyPingTimeout))?;
+    let ui = finish_ping(phy).map_err(timeout_at(Error::ReplyPingTimeout))?;
     let reply = receive(phy, ui, read).map_err(timeout_at(Error::DataTimeout))?;
     phy.delay_us(ui + ui / 2);
     let ui = exchange_ping(phy).map_err(timeout_at(Error::FinalPingTimeout))?;
@@ -217,8 +217,8 @@ fn timeout_at<E>(stage: Error<E>) -> impl FnOnce(Error<E>) -> Error<E> {
     }
 }
 
-/// Send the packet, ending with the sync that leads into the terminal ping
-/// (Figures B.8–B.10).
+/// Send the packet through the high part of the terminal ping. Its leading
+/// edge completes the last sync (Figures B.8–B.10).
 fn send<T: Transport>(
     phy: &mut T,
     packet: impl IntoIterator<Item = u8>,
@@ -226,14 +226,14 @@ fn send<T: Transport>(
     // The bus is low after the charger's active-low interval.
     let mut previous = false;
     for byte in packet {
-        sync(phy, previous, byte & 0x80 != 0)?;
-        for bit in (0..8).rev() {
+        sync_then_hold(phy, previous, byte & 0x80 != 0, UI_US)?;
+        for bit in (0..7).rev() {
             hold(phy, byte & (1 << bit) != 0, UI_US)?;
         }
         previous = parity_bit(byte);
         hold(phy, previous, UI_US)?;
     }
-    sync(phy, previous, true)
+    sync_then_hold(phy, previous, true, PING_UI * UI_US)
 }
 
 /// A complete charger reply, checked once the bus is idle again.
@@ -328,18 +328,17 @@ pub fn reset_bus<T: Transport>(phy: &mut T) -> Result<(), Error<T::Error>> {
 
 /// Send the terminal ping and return the UI measured from the charger's.
 fn exchange_ping<T: Transport>(phy: &mut T) -> Result<u32, Error<T::Error>> {
-    let end = ping(phy)?;
-    let start = wait_level(phy, true, end + RESPONSE_US)?;
-    ping_end(phy, start)
+    hold(phy, true, PING_UI * UI_US)?;
+    finish_ping(phy)
 }
 
-fn ping<T: Transport>(phy: &mut T) -> Result<u32, Error<T::Error>> {
-    hold(phy, true, PING_UI * UI_US)?;
+fn finish_ping<T: Transport>(phy: &mut T) -> Result<u32, Error<T::Error>> {
     let end = phy.now_us();
     // Appendix B requires one UI actively low before releasing the bus.
     hold(phy, false, UI_US)?;
     phy.drive(None).map_err(Error::Transport)?;
-    Ok(end)
+    let start = wait_level(phy, true, end + RESPONSE_US)?;
+    ping_end(phy, start)
 }
 
 /// Wait for a charger ping that began at `start` to end, check its width
@@ -360,11 +359,33 @@ fn ping_end<T: Transport>(phy: &mut T, start: u32) -> Result<u32, Error<T::Error
 
 /// Appendix B.3.3: drive at least three edges between `previous` (the bus
 /// level, or the last parity bit) and the `next` level.
-fn sync<T: Transport>(phy: &mut T, previous: bool, next: bool) -> Result<(), Error<T::Error>> {
-    hold(phy, !previous, UI_US / 4)?;
-    hold(phy, previous, UI_US / 4)?;
-    if previous == next {
+fn sync_then_hold<T: Transport>(
+    phy: &mut T,
+    previous: bool,
+    next: bool,
+    us: u32,
+) -> Result<(), Error<T::Error>> {
+    let (before, driven) = phy.with_tx_sync(|phy| {
         hold(phy, !previous, UI_US / 4)?;
+        hold(phy, previous, UI_US / 4)?;
+        if previous == next {
+            hold(phy, !previous, UI_US / 4)?;
+        }
+        // A pending interrupt must not lengthen the last quarter UI.
+        let before = phy.now_us();
+        phy.drive(Some(next)).map_err(Error::Transport)?;
+        let driven = phy.now_us();
+        if driven.saturating_sub(before) > UI_US / 4 / TX_TOLERANCE_DIVISOR {
+            return Err(Error::LongSync);
+        }
+        Ok((before, driven))
+    })?;
+    // Service deferred work inside the following bit or ping, not on top
+    // of it. This interval starts only once the GPIO drive has completed.
+    let deferred = phy.now_us().saturating_sub(driven);
+    phy.delay_us(us.saturating_sub(deferred));
+    if phy.now_us().saturating_sub(before) > us + us / TX_TOLERANCE_DIVISOR {
+        return Err(Error::LongPulse);
     }
     Ok(())
 }

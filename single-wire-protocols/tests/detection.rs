@@ -38,6 +38,8 @@ struct Source {
     stretch_sync: bool,
     drive_us: u64,
     command_edges: Vec<u64>,
+    /// Edge range and time of return from each protected sync.
+    sync_edges: Vec<(usize, usize, u64)>,
     registers: Option<[u8; 256]>,
     commands: Vec<Vec<u8>>,
     command_start: usize,
@@ -73,6 +75,7 @@ impl Source {
             stretch_sync: false,
             drive_us: 0,
             command_edges: vec![],
+            sync_edges: vec![],
             registers: None,
             commands: vec![],
             command_start: 0,
@@ -231,6 +234,15 @@ impl Transport for Source {
             self.now += self.release_us;
         }
         Ok(())
+    }
+    fn with_tx_sync<R>(&mut self, send: impl FnOnce(&mut Self) -> R) -> R {
+        let first = self.command_edges.len();
+        let result = send(self);
+        if self.pings == 1 {
+            self.sync_edges
+                .push((first, self.command_edges.len(), self.now));
+        }
+        result
     }
     fn sample(&mut self) -> Result<bool, ()> {
         let captured = self.now;
@@ -411,6 +423,26 @@ fn two_pulse_sync_samples_the_msb_only_once() {
     assert_eq!(source.pings, 6);
     assert_eq!(source.level, None);
     assert!(!source.contention);
+}
+
+// An interrupt between the last sync delay and the next drive stretches
+// the last pulse. Guard that edge too, but never the 16-UI ping itself.
+#[test]
+fn sync_guard_ends_at_first_bit_or_ping_edge() {
+    let mut source = Source::new([Reply::Ack(0xb8)]);
+    assert!(detect(&mut source).is_ok());
+    // READ 0x7e and its CRC 0x12 use both two- and three-pulse syncs.
+    assert_eq!(source.sync_edges.len(), 4);
+    let mut start = 0;
+    for &(first, end, returned) in &source.sync_edges {
+        assert_eq!(first, start);
+        let edges = &source.command_edges[first..end];
+        assert!(matches!(edges.len(), 3 | 4));
+        assert_eq!(edges.last(), Some(&returned));
+        assert!(edges.windows(2).all(|pair| pair[1] - pair[0] == Q));
+        start = end + 8; // Seven remaining data bits and parity.
+    }
+    assert_eq!(source.sync_edges[3].1, source.command_edges.len());
 }
 
 // Fixed GPIO setup must not stretch each 40 µs sync by another setup
