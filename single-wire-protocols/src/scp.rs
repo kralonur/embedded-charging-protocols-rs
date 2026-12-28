@@ -70,6 +70,27 @@ impl Modes {
     }
 }
 
+/// One adjustment-step register (Table B.19). Keep the entire reply byte:
+/// both 0x00 and 0x80 have a zero mantissa, but neither is a NACK.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Ack(u8),
+    Nack,
+    /// A previously decoded size without a register reply. Zero means unknown.
+    Decoded(u16),
+}
+
+impl Step {
+    /// Only a positive step, in mV or mA, can authorize an adjustment.
+    pub fn value(self) -> Option<u16> {
+        match self {
+            Self::Ack(byte) => decode_step(byte),
+            Self::Nack | Self::Decoded(0) => None,
+            Self::Decoded(value) => Some(value),
+        }
+    }
+}
+
 /// Read-only output voltage, current, step and power ratings (Table B.19).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Capabilities {
@@ -77,8 +98,8 @@ pub struct Capabilities {
     pub max_mv: u16,
     pub min_ma: u16,
     pub max_ma: u16,
-    pub vstep_mv: Option<u16>,
-    pub istep_ma: Option<u16>,
+    pub vstep_mv: Step,
+    pub istep_ma: Step,
     /// Rated maximum output power in 0.1 W (deciwatts), register `0x90`.
     pub max_power_dw: Option<u16>,
 }
@@ -160,8 +181,8 @@ impl Detection {
                 max_mv: 0,
                 min_ma: 0,
                 max_ma: 0,
-                vstep_mv: None,
-                istep_ma: None,
+                vstep_mv: Step::Decoded(0),
+                istep_ma: Step::Decoded(0),
                 max_power_dw: None,
             },
         }
@@ -277,11 +298,11 @@ impl Detection {
                 Register::VStep
             }
             Register::VStep => {
-                cap.vstep_mv = read_optional(phy, register)?.and_then(decode_step);
+                cap.vstep_mv = read_optional(phy, register)?.map_or(Step::Nack, Step::Ack);
                 Register::IStep
             }
             Register::IStep => {
-                cap.istep_ma = read_optional(phy, register)?.and_then(decode_step);
+                cap.istep_ma = read_optional(phy, register)?.map_or(Step::Nack, Step::Ack);
                 Register::MaxPower
             }
             Register::MaxPower => {

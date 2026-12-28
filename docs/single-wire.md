@@ -98,6 +98,12 @@ local timing failure as an invalid adapter ping.
 not tell whether a charger answered a discovery ping. Other errors leave
 support undetermined.
 
+SCP capabilities keep both adjustment-step replies (`0x96` voltage,
+`0x97` current). `Step::Ack(byte)` preserves the wire byte, even for a
+zero mantissa; `Step::Nack` means a checked negative reply. Damaged
+traffic still fails detection. Use `Step::value()` for the usable step in
+mV or mA. Neither a zero step nor a rejection permits output control.
+
 ## Output sessions
 
 - A session queues work; each `poll` runs one transaction. `set` refuses with

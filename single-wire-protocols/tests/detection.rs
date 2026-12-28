@@ -1,6 +1,6 @@
 //! Boundary tests exercise the complete wire exchange against a scheduled
 //! source, including all sync/parity/CRC checks and legacy type fallback.
-use single_wire_protocols::scp::{Capabilities, Modes, detect};
+use single_wire_protocols::scp::{Capabilities, Modes, Step, detect};
 use single_wire_protocols::{Error, Transport};
 use std::collections::VecDeque;
 
@@ -329,11 +329,49 @@ fn modern_adapter_requires_a_checked_read_and_reports_modes() {
             max_mv: 11_000,
             min_ma: 1_000,
             max_ma: 6_600,
-            vstep_mv: Some(20),
-            istep_ma: Some(50),
+            vstep_mv: Step::Ack(0x82),
+            istep_ma: Step::Ack(0x85),
             max_power_dw: Some(660),
         })
     );
+}
+
+// An unusable step is diagnostic evidence, never permission to write.
+#[test]
+fn step_replies_keep_nacks_distinct_from_both_zero_encodings() {
+    use single_wire_protocols::{control::RequestError, scp::control::Output};
+
+    let replies = [
+        (Reply::Nack, Step::Nack, None),
+        (Reply::Ack(0), Step::Ack(0), None),
+        (Reply::Ack(0x80), Step::Ack(0x80), None),
+        (Reply::Ack(20), Step::Ack(20), Some(20)),
+        (Reply::Ack(0x85), Step::Ack(0x85), Some(50)),
+    ];
+    for (v, voltage, mv) in replies {
+        for (i, current, ma) in replies {
+            let mut source = Source::new([
+                Reply::Ack(0xb8), // Both modes
+                Reply::Ack(0xa1), // 3300 mV
+                Reply::Ack(0xcc), // 12000 mV
+                Reply::Ack(0x83), // 300 mA
+                Reply::Ack(0xa8), // 4000 mA
+                v,
+                i,
+                Reply::Ack(0xa8), // 40 W
+            ]);
+            let adapter = detect(&mut source).unwrap();
+            let cap = adapter.capabilities.unwrap();
+            assert_eq!((cap.vstep_mv, cap.istep_ma), (voltage, current));
+            assert_eq!((voltage.value(), current.value()), (mv, ma));
+            let output = Output::new(adapter, 5_000, 1_000);
+            if mv.is_some() && ma.is_some() {
+                assert!(output.is_ok());
+            } else {
+                assert_eq!(output, Err(RequestError::MissingRatings));
+            }
+        }
+    }
 }
 
 #[test]
@@ -491,8 +529,8 @@ fn controlled_adapter() -> single_wire_protocols::scp::Adapter {
             max_mv: 11_000,
             min_ma: 300,
             max_ma: 3_200,
-            vstep_mv: Some(20),
-            istep_ma: Some(50),
+            vstep_mv: Step::Ack(20),
+            istep_ma: Step::Ack(50),
             max_power_dw: Some(350),
         }),
     }
