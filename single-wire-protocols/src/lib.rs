@@ -52,8 +52,17 @@ pub trait Transport {
 pub enum Error<E> {
     #[error("single-wire physical transport failed")]
     Transport(E),
+    /// Undifferentiated timing failure from earlier recordings.
     #[error("single-wire timing budget exceeded")]
     Timing,
+    #[error("single-wire input sample took too long")]
+    SlowSample,
+    #[error("single-wire receive sample missed its deadline")]
+    LateSample,
+    #[error("single-wire transmit sync overran its budget")]
+    LongSync,
+    #[error("single-wire transmit bit or ping overran its budget")]
+    LongPulse,
     #[error("single-wire response timeout")]
     Timeout,
     #[error("no ping after the register command")]
@@ -79,21 +88,29 @@ pub enum Error<E> {
 }
 
 impl<E> Error<E> {
+    /// A local timing failure is not a missing or malformed adapter reply.
+    pub fn is_timing(&self) -> bool {
+        matches!(
+            self,
+            Self::Timing | Self::SlowSample | Self::LateSample | Self::LongSync | Self::LongPulse
+        )
+    }
+
     /// Damaged or unanswered traffic, which the terminal retries (B.3.7.1
     /// and B.3.7.2). A NACK is a valid answer and a transport failure is the
     /// caller's to handle.
     fn is_retryable(&self) -> bool {
-        matches!(
-            self,
-            Self::Timing
-                | Self::Timeout
-                | Self::ReplyPingTimeout
-                | Self::DataTimeout
-                | Self::FinalPingTimeout
-                | Self::Framing
-                | Self::Parity
-                | Self::Crc
-                | Self::Ack
-        )
+        self.is_timing()
+            || matches!(
+                self,
+                Self::Timeout
+                    | Self::ReplyPingTimeout
+                    | Self::DataTimeout
+                    | Self::FinalPingTimeout
+                    | Self::Framing
+                    | Self::Parity
+                    | Self::Crc
+                    | Self::Ack
+            )
     }
 }

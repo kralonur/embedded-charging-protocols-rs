@@ -32,9 +32,12 @@ struct Source {
     /// Time from releasing D− or sampling its level until the call returns.
     release_us: u64,
     sample_us: u64,
+    poll_overhead_us: u64,
     read_bits: Vec<bool>,
     contention: bool,
     stretch_sync: bool,
+    drive_us: u64,
+    command_edges: Vec<u64>,
     registers: Option<[u8; 256]>,
     commands: Vec<Vec<u8>>,
     command_start: usize,
@@ -64,9 +67,12 @@ impl Source {
             command_gap: None,
             release_us: 0,
             sample_us: 0,
+            poll_overhead_us: 0,
             read_bits: vec![],
             contention: false,
             stretch_sync: false,
+            drive_us: 0,
+            command_edges: vec![],
             registers: None,
             commands: vec![],
             command_start: 0,
@@ -212,6 +218,12 @@ impl Transport for Source {
         {
             self.command_gap = Some(self.now - end);
         }
+        if high.is_some() {
+            self.now += self.drive_us;
+            if self.pings == 1 && !self.pending {
+                self.command_edges.push(self.now);
+            }
+        }
         self.level = high;
         if high.is_none() && self.pending {
             self.pending = false;
@@ -253,6 +265,9 @@ impl Transport for Source {
             self.read_bits.push(high);
         }
         self.now += u64::from(us);
+        if us == 1 {
+            self.now += self.poll_overhead_us;
+        }
         if self.stretch_sync && us == 40 && self.level.is_some() {
             self.now += 5;
         }
@@ -381,6 +396,41 @@ fn corrupt_packets_do_not_fall_back_or_claim_scp() {
     }
 }
 
+// The ACK starts with a three-pulse sync and the data with two. A 3 µs
+// poll reaches the 80 µs centre 1 µs late; an 8 µs sample is still legal.
+// Checking that same deadline again after the sample would reject it.
+#[test]
+fn two_pulse_sync_samples_the_msb_only_once() {
+    let mut source = Source::new([Reply::Ack(0xb8)]);
+    source.sample_us = 8;
+    source.poll_overhead_us = 2;
+    assert_eq!(
+        detect(&mut source).map(|adapter| adapter.type0),
+        Ok(Some(0xb8))
+    );
+    assert_eq!(source.pings, 6);
+    assert_eq!(source.level, None);
+    assert!(!source.contention);
+}
+
+// Fixed GPIO setup must not stretch each 40 µs sync by another setup
+// time. The three leading pulses run right up to the command's first bit.
+#[test]
+fn command_sync_accounts_for_gpio_setup() {
+    for setup in 0..=4 {
+        let mut source = Source::new([Reply::Ack(0xb8)]);
+        source.drive_us = setup;
+        assert!(detect(&mut source).is_ok());
+        for pair in source.command_edges[..4].windows(2) {
+            assert_eq!(pair[1] - pair[0], Q);
+        }
+    }
+    let mut source = Source::new([]);
+    source.drive_us = 5;
+    assert_eq!(detect(&mut source), Err(Error::LongSync));
+    assert_eq!(source.level, None);
+}
+
 #[test]
 fn absent_or_slow_transport_fails_bounded_and_releases() {
     let mut source = Source::new([]);
@@ -391,11 +441,11 @@ fn absent_or_slow_transport_fails_bounded_and_releases() {
     assert!(source.now < 48_000);
     let mut source = Source::new([]);
     source.sample_us = 9;
-    assert_eq!(detect(&mut source), Err(Error::Timing));
+    assert_eq!(detect(&mut source), Err(Error::SlowSample));
     assert_eq!(source.level, None);
     let mut source = Source::new([]);
     source.stretch_sync = true;
-    assert_eq!(detect(&mut source), Err(Error::Timing));
+    assert_eq!(detect(&mut source), Err(Error::LongSync));
     assert_eq!(source.level, None);
 }
 
@@ -542,6 +592,25 @@ fn fcp_detect(source: &mut Source) -> Result<single_wire_protocols::fcp::Adapter
             return Ok(adapter);
         }
     }
+}
+
+// FCP reads the fault latch first, then writes the selected voltage. A
+// local write overrun must not turn into a missing adapter on silent retries.
+#[test]
+fn failed_write_keeps_local_timing_fault_through_silence() {
+    use single_wire_protocols::control::ControlError;
+    use single_wire_protocols::fcp::{Output, Session};
+    let mut source = fcp_source();
+    let adapter = fcp_detect(&mut source).unwrap();
+    let mut session = Session::start(adapter, Output::new(adapter, 9_000).unwrap()).unwrap();
+    session.poll(&mut source).unwrap();
+    source.stretch_sync = true;
+    source.silent_on_retry = true;
+    assert_eq!(
+        session.poll(&mut source),
+        Err(ControlError::Wire(Error::LongSync))
+    );
+    assert_eq!(source.level, None);
 }
 
 // FCP sets a listed voltage, reads it back and only then applies it;

@@ -119,16 +119,14 @@ pub(super) fn retried<T: Transport, R>(
     report: Report,
     mut attempt: impl FnMut(&mut T) -> Result<R, Error<T::Error>>,
 ) -> Result<R, Error<T::Error>> {
-    // A read may lose the link after a damaged reply. Don't replace the
-    // first fault with silence, or mistake a local timing fault for one
-    // the charger can fix. Success, NACK and transport errors always win.
+    // A silent retry must not hide a local timing failure. For register
+    // reads also keep the first communication fault; success, NACK and
+    // transport errors always win.
     let mut first = None;
     for _ in 1..ATTEMPTS {
         match attempt(phy) {
             Err(error) if error.is_retryable() => {
-                if matches!(report, Report::First)
-                    && (first.is_none() || matches!(error, Error::Timing))
-                {
+                if error.is_timing() || (matches!(report, Report::First) && first.is_none()) {
                     first = Some(error);
                 }
                 phy.delay_us(RECOVERY_UI * UI_US);
@@ -137,7 +135,10 @@ pub(super) fn retried<T: Transport, R>(
         }
     }
     match attempt(phy) {
-        Err(error) if error.is_retryable() && !matches!(error, Error::Timing) => {
+        Err(Error::Timeout) => Err(first.unwrap_or(Error::Timeout)),
+        Err(error)
+            if matches!(report, Report::First) && error.is_retryable() && !error.is_timing() =>
+        {
             Err(first.unwrap_or(error))
         }
         result => result,
@@ -404,9 +405,15 @@ fn receive_byte<T: Transport>(
     previous: bool,
     ui: u32,
 ) -> Result<(u8, bool), Error<T::Error>> {
-    let (start, _) = receive_sync(phy, previous, ui)?;
-    let mut byte = 0;
-    for index in 0..8 {
+    let (start, level) = receive_sync(phy, previous, ui)?;
+    // After two pulses the sync discriminator already sampled the MSB
+    // at its centre. After three it sampled early, so wait for bit zero.
+    let (mut byte, next) = if level != previous {
+        (u8::from(level), 1)
+    } else {
+        (0, 0)
+    };
+    for index in next..8 {
         wait_until(phy, start + ui * index + ui / 2)?;
         byte = (byte << 1) | u8::from(sample(phy)?);
     }
@@ -421,7 +428,7 @@ pub(super) fn sample<T: Transport>(phy: &mut T) -> Result<bool, Error<T::Error>>
     let before = phy.now_us();
     let high = phy.sample().map_err(Error::Transport)?;
     if phy.now_us().saturating_sub(before) > SAMPLE_MAX_US {
-        return Err(Error::Timing);
+        return Err(Error::SlowSample);
     }
     Ok(high)
 }
@@ -434,7 +441,7 @@ pub(super) fn wait_until<T: Transport>(phy: &mut T, deadline: u32) -> Result<(),
     }
     // A pause can occur inside the wait, not only before it starts.
     if phy.now_us() > deadline + SAMPLE_MAX_US {
-        return Err(Error::Timing);
+        return Err(Error::LateSample);
     }
     Ok(())
 }
@@ -461,10 +468,24 @@ fn wait_level<T: Transport>(
 pub(super) fn hold<T: Transport>(phy: &mut T, high: bool, us: u32) -> Result<(), Error<T::Error>> {
     let before = phy.now_us();
     phy.drive(Some(high)).map_err(Error::Transport)?;
-    phy.delay_us(us);
-    let allowed = us + us / TX_TOLERANCE_DIVISOR;
-    if phy.now_us().saturating_sub(before) > allowed {
-        return Err(Error::Timing);
+    let slack = us / TX_TOLERANCE_DIVISOR;
+    let sync = us == UI_US / 4;
+    // Time a short sync from the drive call, not its return. With fixed
+    // GPIO latency this avoids adding that latency to every pulse. Never
+    // spend more than the 4 µs slack, even if the edge was at the very
+    // end of drive(). Bits, pings and resets keep their full hold time.
+    let setup = if sync {
+        phy.now_us().saturating_sub(before)
+    } else {
+        0
+    };
+    phy.delay_us(us - setup.min(slack));
+    if setup > slack || phy.now_us().saturating_sub(before) > us + slack {
+        return Err(if sync {
+            Error::LongSync
+        } else {
+            Error::LongPulse
+        });
     }
     Ok(())
 }

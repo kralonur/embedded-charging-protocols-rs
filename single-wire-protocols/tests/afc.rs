@@ -267,7 +267,7 @@ fn local_timing_failures_survive_later_silent_retries() {
         stall_tx_once: true,
         ..Source::default()
     };
-    assert_eq!(request(&mut source, Voltage::V5), Err(Error::Timing));
+    assert_eq!(request(&mut source, Voltage::V5), Err(Error::LongPulse));
     source.assert_released();
 }
 
@@ -276,7 +276,7 @@ fn receive_preemption_cannot_silently_shift_ping_sample_counts() {
     let mut source = Source::scheduled(16 * UI, UI);
     source.pulses.truncate(1);
     source.stall_rx_once = true;
-    assert_eq!(request(&mut source, Voltage::V5), Err(Error::Timing));
+    assert_eq!(request(&mut source, Voltage::V5), Err(Error::LateSample));
     // Only the three retrying master pings; never send command data based
     // on the first response's shortened, shifted sample count.
     assert_eq!(
@@ -302,14 +302,14 @@ fn transport_and_timing_failures_release_the_line() {
         sample_cost: 9,
         ..Source::default()
     };
-    assert_eq!(request(&mut slow, Voltage::V5), Err(Error::Timing));
+    assert_eq!(request(&mut slow, Voltage::V5), Err(Error::SlowSample));
     slow.assert_released();
 
     let mut stretched = Source::scheduled(16 * UI, UI);
     // No command or closing master ping follows the damaged first sync.
     stretched.pulses.truncate(1);
     stretched.stretch_sync = true;
-    assert_eq!(request(&mut stretched, Voltage::V5), Err(Error::Timing));
+    assert_eq!(request(&mut stretched, Voltage::V5), Err(Error::LongSync));
     stretched.assert_released();
 }
 

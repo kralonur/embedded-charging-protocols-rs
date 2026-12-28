@@ -57,7 +57,15 @@ reset pulse on shutdown; releasing D+ alone does not prove default output.
 - `sample` must return within 8 µs, and a drive may overrun its interval by at
   most 10%, so a 40 µs sync stays inside Table B.4. AFC reuses these physical
   timing guards as an implementation budget, not its transaction framing.
-  Missed deadlines end the transaction with `Timing`, never a shifted sample.
+  A quarter-UI hold counts GPIO setup against the nominal interval; setup
+  over 4 µs still fails, and the wait is never shorter than 36 µs. Measure
+  physical edges separately: a software guard cannot see the exact transition
+  inside a GPIO call. After a two-pulse sync the discriminator itself samples
+  the first bit at its centre; three pulses still need a separate sample.
+- `Error::is_timing()` distinguishes local failures from bad replies:
+  `SlowSample` (input access), `LateSample` (missed receive deadline),
+  `LongSync` (quarter UI), `LongPulse` (other driven intervals), or `Timing`
+  for older undifferentiated reports.
 - `now_us` is monotonic and must not wrap during a transaction; `delay_us`
   waits at least the given time.
 - A read takes about 30 ms and must not be preempted for more than a few µs.
@@ -79,7 +87,7 @@ including the post-increment upper bound, rather than exact edge widths.
 Its 2 ms response-data skip does not require a decodable reply byte.
 It does not discover voltage/current ratings. Nominal intervals come from
 that driver's constants, not its platform-specific `ndelay` compensation.
-Late receive samples fail with `Timing`; later silence must not relabel a
+Late receive samples fail with `LateSample`; later silence must not relabel a
 local timing failure as an invalid adapter ping.
 `NotScp` and `NotFcp` mean the charger answered without the protocol. A
 `Timeout` before `answered()` means the first read did not complete. It does
