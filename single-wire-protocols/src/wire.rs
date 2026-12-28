@@ -88,7 +88,7 @@ pub(super) fn read<T: Transport>(
     register: u8,
     mut opening: Option<u32>,
 ) -> Result<u8, Error<T::Error>> {
-    retried(phy, |phy| {
+    retried(phy, Report::First, |phy| {
         attempt(phy, &[READ, register], true, opening.take())
     })
 }
@@ -109,17 +109,39 @@ pub(super) fn discover<T: Transport, D>(
     }
 }
 
+pub(super) enum Report {
+    First,
+    Last,
+}
+
 pub(super) fn retried<T: Transport, R>(
     phy: &mut T,
+    report: Report,
     mut attempt: impl FnMut(&mut T) -> Result<R, Error<T::Error>>,
 ) -> Result<R, Error<T::Error>> {
+    // A read may lose the link after a damaged reply. Don't replace the
+    // first fault with silence, or mistake a local timing fault for one
+    // the charger can fix. Success, NACK and transport errors always win.
+    let mut first = None;
     for _ in 1..ATTEMPTS {
         match attempt(phy) {
-            Err(error) if error.is_retryable() => phy.delay_us(RECOVERY_UI * UI_US),
+            Err(error) if error.is_retryable() => {
+                if matches!(report, Report::First)
+                    && (first.is_none() || matches!(error, Error::Timing))
+                {
+                    first = Some(error);
+                }
+                phy.delay_us(RECOVERY_UI * UI_US);
+            }
             result => return result,
         }
     }
-    attempt(phy)
+    match attempt(phy) {
+        Err(error) if error.is_retryable() && !matches!(error, Error::Timing) => {
+            Err(first.unwrap_or(error))
+        }
+        result => result,
+    }
 }
 
 /// Write one or two registers, retrying damaged or unanswered transactions
@@ -133,11 +155,11 @@ pub(super) fn write<T: Transport>(
     value: &[u8],
 ) -> Result<(), Error<T::Error>> {
     match value {
-        [byte] => retried(phy, |phy| {
+        [byte] => retried(phy, Report::Last, |phy| {
             attempt(phy, &[WRITE, register, *byte], false, None)
         })
         .map(|_| ()),
-        [high, low] => retried(phy, |phy| {
+        [high, low] => retried(phy, Report::Last, |phy| {
             attempt(phy, &[MULTI_WRITE, register, 2, *high, *low], false, None)
         })
         .map(|_| ()),
@@ -283,6 +305,24 @@ pub fn discovery_ping<T: Transport>(phy: &mut T) -> Result<(), Error<T::Error>> 
     let ui = result?;
     phy.delay_us(SETTLE_UI * ui);
     Ok(())
+}
+
+/// Reset an unresponsive SCP/FCP link (B.3.4, Figure B.11), not the
+/// connection. The caller must check default VBUS and idle lines first,
+/// then verify them again before starting a fresh detector. This does not
+/// establish a link or confirm the output. Never use during output control.
+pub fn reset_bus<T: Transport>(phy: &mut T) -> Result<(), Error<T::Error>> {
+    // Table B.4: Treset in UI, followed by one actively low UI (Tfc_low).
+    const RESET_UI: u32 = 100;
+    phy.drive(None).map_err(Error::Transport)?;
+    // Allow even an interrupted response to finish before driving D−.
+    phy.delay_us(RECOVERY_UI * UI_US);
+    if sample(phy)? {
+        return Err(Error::Framing);
+    }
+    let result = hold(phy, true, RESET_UI * UI_US).and_then(|()| hold(phy, false, UI_US));
+    phy.drive(None).map_err(Error::Transport)?;
+    result
 }
 
 /// Send the terminal ping and return the UI measured from the charger's.

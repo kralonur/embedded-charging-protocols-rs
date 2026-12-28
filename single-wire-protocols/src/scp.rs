@@ -167,6 +167,11 @@ impl Detection {
         }
     }
 
+    /// Address the next poll will read, for reporting a failed transaction.
+    pub fn next_register(&self) -> u8 {
+        self.next as u8
+    }
+
     /// Whether the adapter has answered a read, even with a NACK.
     /// A discovery ping alone does not count.
     pub fn answered(&self) -> bool {

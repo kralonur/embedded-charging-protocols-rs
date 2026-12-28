@@ -78,7 +78,7 @@ pub fn request<T: Transport>(phy: &mut T, voltage: Voltage) -> Result<(), Error<
     // damaged/partial exchange into a claim that the charger was silent.
     let mut answered = false;
     let mut timing_failed = false;
-    wire::retried(phy, |phy| {
+    wire::retried(phy, wire::Report::Last, |phy| {
         let result = exchange(phy, voltage.byte(), &mut answered);
         phy.drive(None).map_err(Error::Transport)?;
         match result {

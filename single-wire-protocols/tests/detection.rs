@@ -24,6 +24,7 @@ struct Source {
     pings: usize,
     pending: bool,
     silent: bool,
+    silent_on_retry: bool,
     /// Ignore the opening, post-command or closing ping of every attempt.
     skip_ping: Option<usize>,
     skip_data: bool,
@@ -57,6 +58,7 @@ impl Source {
             pings: 0,
             pending: false,
             silent: false,
+            silent_on_retry: false,
             skip_ping: None,
             skip_data: false,
             command_gap: None,
@@ -235,6 +237,7 @@ impl Transport for Source {
         // The 100-UI gap before a retry: an aborted attempt starts over at
         // a fresh transaction, with no partial command bits kept.
         if us == 100 * UI as u32 {
+            self.silent |= self.silent_on_retry;
             self.pings = self.pings.div_ceil(3) * 3;
             self.pending = false;
             self.read_bits.truncate(self.command_start);
@@ -743,6 +746,35 @@ fn discovery_distinguishes_silence_from_a_failed_register_exchange() {
             assert_eq!(source.read_bits.len(), 1);
         }
     }
+}
+
+// A charger can go silent after the first command. A retry's unanswered
+// opening ping must not erase the original failure or change its address.
+#[test]
+fn read_fault_survives_silent_retries_but_not_a_valid_reply() {
+    use single_wire_protocols::{DiscoveryError, fcp, scp};
+
+    let mut source = Source::new([]);
+    source.skip_ping = Some(2);
+    source.silent_on_retry = true;
+    assert_eq!(
+        scp::Detection::discover(&mut source).unwrap_err(),
+        DiscoveryError::Read(Error::ReplyPingTimeout)
+    );
+    assert_eq!(source.level, None);
+
+    let mut source = Source::new([Reply::Ack(2), Reply::BadCrc]);
+    source.silent_on_retry = true;
+    let mut detector = fcp::Detection::discover(&mut source).unwrap();
+    assert_eq!(detector.next_register(), 0x30);
+    assert_eq!(detector.poll(&mut source), Err(Error::Crc));
+    assert_eq!(detector.next_register(), 0x30);
+    assert_eq!(source.level, None);
+
+    let mut source = Source::new([Reply::BadParity, Reply::Nack]);
+    let detector = scp::Detection::discover(&mut source).unwrap();
+    assert_eq!(detector.next_register(), 0x80);
+    assert_eq!(source.pings, 6);
 }
 
 // The Table B.3 limits apply even at the end of Figure B.6's five-UI

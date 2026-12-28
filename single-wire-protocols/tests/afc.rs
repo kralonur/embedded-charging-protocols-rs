@@ -342,6 +342,36 @@ fn reset_uses_a_100_ui_pulse_and_releases_even_after_a_drive_error() {
     }
 }
 
+// Unlike AFC, Figure B.11 requires an actively low UI after Treset.
+#[test]
+fn scp_fcp_reset_waits_for_idle_and_holds_low_before_release() {
+    use single_wire_protocols::reset_bus;
+
+    let mut source = Source::default();
+    reset_bus(&mut source).unwrap();
+    assert_eq!(
+        source.driven,
+        [
+            (0, None),
+            (RECOVERY, Some(true)),
+            (RECOVERY + RESET, Some(false)),
+            (RECOVERY + RESET + UI, None),
+        ]
+    );
+    let mut busy = Source::default();
+    busy.pulses.push(0..RECOVERY + UI);
+    assert_eq!(reset_bus(&mut busy), Err(Error::Framing));
+    assert_eq!(busy.driven, [(0, None)]);
+    for fail_drive in [1, 2] {
+        let mut source = Source {
+            fail_drive: Some(fail_drive),
+            ..Source::default()
+        };
+        assert_eq!(reset_bus(&mut source), Err(Error::Transport(())));
+        source.assert_released();
+    }
+}
+
 #[test]
 fn detection_and_session_only_send_explicitly_queued_requests() {
     let mut detection = Detection::new();

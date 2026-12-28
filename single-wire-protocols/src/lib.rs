@@ -18,7 +18,7 @@ pub mod scp;
 pub mod sniff;
 mod wire;
 
-pub use wire::discovery_ping;
+pub use wire::{discovery_ping, reset_bus};
 
 /// Only a failed opening ping is a reason to keep searching for a link.
 /// Once a complete ping was received, even a failed read ends discovery.

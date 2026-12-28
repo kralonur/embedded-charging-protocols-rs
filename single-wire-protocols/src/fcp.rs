@@ -89,6 +89,15 @@ impl Detection {
         }
     }
 
+    /// Address the next poll will read, for reporting a failed transaction.
+    pub fn next_register(&self) -> u8 {
+        match self.capability {
+            None => CAPABILITIES,
+            Some(last) if self.len <= usize::from(last) => OUTPUT_V0 + self.len as u8,
+            Some(_) => MAX_POWER,
+        }
+    }
+
     /// Whether the adapter has answered a read, even with a NACK.
     /// A discovery ping alone does not count.
     pub fn answered(&self) -> bool {
@@ -126,19 +135,20 @@ impl Detection {
     }
 
     pub fn poll<T: Transport>(&mut self, phy: &mut T) -> Result<Option<Adapter>, Error<T::Error>> {
-        let Some(capability) = self.capability else {
+        let register = self.next_register();
+        if register == CAPABILITIES {
             self.read_first(phy, None)?;
             return Ok(None);
-        };
-        if self.len <= usize::from(capability) {
-            self.levels[self.len] = match wire::read_address(phy, OUTPUT_V0 + self.len as u8) {
+        }
+        if register != MAX_POWER {
+            self.levels[self.len] = match wire::read_address(phy, register) {
                 Err(Error::Nack) => return Err(Error::NotFcp),
                 result => u16::from(result?) * STEP_MV,
             };
             self.len += 1;
             return Ok(None);
         }
-        let max_power_mw = match wire::read_address(phy, MAX_POWER) {
+        let max_power_mw = match wire::read_address(phy, register) {
             Err(Error::Nack) => None,
             result => Some(u32::from(result?) * MAX_POWER_STEP_MW).filter(|mw| *mw > 0),
         };

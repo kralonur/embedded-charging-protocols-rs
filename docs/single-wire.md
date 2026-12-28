@@ -31,11 +31,21 @@ use the valid discovery reply as the opening ping of the first register
 read, sending the command after 1.5 measured UI. Each call makes one
 discovery attempt. Only `DiscoveryError::Ping` means discovery failed;
 `DiscoveryError::Read` means the link answered but identification failed.
-Read retries use fresh opening pings, never a cached clock. On the last
-attempt, `Timeout` indicates no opening ping, `ReplyPingTimeout` no ping
-after the command, `DataTimeout` incomplete response data and
-`FinalPingTimeout` no closing ping. Continue a successful discovery
-with `poll`; the first read alone is not an adapter.
+Read retries use fresh opening pings, never a cached clock. If all attempts
+fail, the first read error survives silent retries. Local timing and
+transport faults take precedence; a valid response still wins. `Timeout`
+indicates no opening ping, `ReplyPingTimeout` no ping after the command,
+`DataTimeout` incomplete response data and `FinalPingTimeout` no closing
+ping. Continue a successful discovery with `poll`; the first read alone is
+not an adapter. `next_register()` identifies the address before each read.
+
+For a previously responsive link that fails during identification, the caller
+may use `reset_bus` once (B.3.4, Figure B.11). With D+ held at 0.6 V, check
+default VBUS and idle D− first. The helper waits 100 UI released, checks D−
+low, drives it high for 100 UI (16 ms), then low for one UI before release.
+It does not wait for or validate a reply. Recheck the rail and both lines
+and start fresh identification with a new ping, never from partial ratings.
+Do not reset on a negative reply, for local failures or during output control.
 
 Do not use this discovery sequence for AFC. AFC uses its own
 reset pulse on shutdown; releasing D+ alone does not prove default output.
