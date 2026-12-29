@@ -51,14 +51,8 @@ pub struct Output {
 impl Output {
     pub fn new(adapter: Adapter, mv: u16, ma: u16) -> Result<Self, RequestError> {
         let cap = adapter.capabilities.ok_or(RequestError::MissingRatings)?;
-        let vstep = cap
-            .vstep_mv
-            .filter(|v| *v > 0)
-            .ok_or(RequestError::MissingRatings)?;
-        let istep = cap
-            .istep_ma
-            .filter(|v| *v > 0)
-            .ok_or(RequestError::MissingRatings)?;
+        let vstep = cap.vstep_mv.value().ok_or(RequestError::MissingRatings)?;
+        let istep = cap.istep_ma.value().ok_or(RequestError::MissingRatings)?;
         let power = cap.max_power_dw.ok_or(RequestError::MissingRatings)?;
         if mv == 0
             || ma == 0
@@ -347,7 +341,7 @@ impl Session {
 }
 
 fn minimum_current(adapter: Adapter, cap: Capabilities) -> Option<u16> {
-    let step = cap.istep_ma?;
+    let step = cap.istep_ma.value()?;
     (cap.min_ma..=cap.max_ma).find(|ma| {
         *ma > 0
             && (*ma - cap.min_ma).is_multiple_of(step)

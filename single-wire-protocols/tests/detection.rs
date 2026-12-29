@@ -1,6 +1,6 @@
 //! Boundary tests exercise the complete wire exchange against a scheduled
 //! source, including all sync/parity/CRC checks and legacy type fallback.
-use single_wire_protocols::scp::{Capabilities, Modes, detect};
+use single_wire_protocols::scp::{Capabilities, Modes, Step, detect};
 use single_wire_protocols::{Error, Transport};
 use std::collections::VecDeque;
 
@@ -24,12 +24,22 @@ struct Source {
     pings: usize,
     pending: bool,
     silent: bool,
+    silent_on_retry: bool,
+    /// Ignore the opening, post-command or closing ping of every attempt.
+    skip_ping: Option<usize>,
+    skip_data: bool,
+    command_gap: Option<u64>,
     /// Time from releasing D− or sampling its level until the call returns.
     release_us: u64,
     sample_us: u64,
+    poll_overhead_us: u64,
     read_bits: Vec<bool>,
     contention: bool,
     stretch_sync: bool,
+    drive_us: u64,
+    command_edges: Vec<u64>,
+    /// Edge range and time of return from each protected sync.
+    sync_edges: Vec<(usize, usize, u64)>,
     registers: Option<[u8; 256]>,
     commands: Vec<Vec<u8>>,
     command_start: usize,
@@ -53,11 +63,19 @@ impl Source {
             pings: 0,
             pending: false,
             silent: false,
+            silent_on_retry: false,
+            skip_ping: None,
+            skip_data: false,
+            command_gap: None,
             release_us: 0,
             sample_us: 0,
+            poll_overhead_us: 0,
             read_bits: vec![],
             contention: false,
             stretch_sync: false,
+            drive_us: 0,
+            command_edges: vec![],
+            sync_edges: vec![],
             registers: None,
             commands: vec![],
             command_start: 0,
@@ -72,7 +90,7 @@ impl Source {
 
     fn response(&mut self) {
         self.edges.clear();
-        if self.silent {
+        if self.silent || self.skip_ping == Some(self.pings % 3) {
             return;
         }
         let ui = self.ui;
@@ -80,7 +98,7 @@ impl Source {
         self.edges.push((at, true));
         at += 16 * ui;
         self.edges.push((at, false));
-        if self.pings % 3 != 2 {
+        if self.pings % 3 != 2 || self.skip_data {
             return;
         }
         at += 3 * ui;
@@ -196,6 +214,19 @@ impl Transport for Source {
         {
             self.contention = true;
         }
+        if self.pings == 1
+            && high.is_some()
+            && self.level.is_none()
+            && let Some(&(end, _)) = self.edges.last()
+        {
+            self.command_gap = Some(self.now - end);
+        }
+        if high.is_some() {
+            self.now += self.drive_us;
+            if self.pings == 1 && !self.pending {
+                self.command_edges.push(self.now);
+            }
+        }
         self.level = high;
         if high.is_none() && self.pending {
             self.pending = false;
@@ -203,6 +234,15 @@ impl Transport for Source {
             self.now += self.release_us;
         }
         Ok(())
+    }
+    fn with_tx_sync<R>(&mut self, send: impl FnOnce(&mut Self) -> R) -> R {
+        let first = self.command_edges.len();
+        let result = send(self);
+        if self.pings == 1 {
+            self.sync_edges
+                .push((first, self.command_edges.len(), self.now));
+        }
+        result
     }
     fn sample(&mut self) -> Result<bool, ()> {
         let captured = self.now;
@@ -221,6 +261,7 @@ impl Transport for Source {
         // The 100-UI gap before a retry: an aborted attempt starts over at
         // a fresh transaction, with no partial command bits kept.
         if us == 100 * UI as u32 {
+            self.silent |= self.silent_on_retry;
             self.pings = self.pings.div_ceil(3) * 3;
             self.pending = false;
             self.read_bits.truncate(self.command_start);
@@ -236,6 +277,9 @@ impl Transport for Source {
             self.read_bits.push(high);
         }
         self.now += u64::from(us);
+        if us == 1 {
+            self.now += self.poll_overhead_us;
+        }
         if self.stretch_sync && us == 40 && self.level.is_some() {
             self.now += 5;
         }
@@ -285,11 +329,49 @@ fn modern_adapter_requires_a_checked_read_and_reports_modes() {
             max_mv: 11_000,
             min_ma: 1_000,
             max_ma: 6_600,
-            vstep_mv: Some(20),
-            istep_ma: Some(50),
+            vstep_mv: Step::Ack(0x82),
+            istep_ma: Step::Ack(0x85),
             max_power_dw: Some(660),
         })
     );
+}
+
+// An unusable step is diagnostic evidence, never permission to write.
+#[test]
+fn step_replies_keep_nacks_distinct_from_both_zero_encodings() {
+    use single_wire_protocols::{control::RequestError, scp::control::Output};
+
+    let replies = [
+        (Reply::Nack, Step::Nack, None),
+        (Reply::Ack(0), Step::Ack(0), None),
+        (Reply::Ack(0x80), Step::Ack(0x80), None),
+        (Reply::Ack(20), Step::Ack(20), Some(20)),
+        (Reply::Ack(0x85), Step::Ack(0x85), Some(50)),
+    ];
+    for (v, voltage, mv) in replies {
+        for (i, current, ma) in replies {
+            let mut source = Source::new([
+                Reply::Ack(0xb8), // Both modes
+                Reply::Ack(0xa1), // 3300 mV
+                Reply::Ack(0xcc), // 12000 mV
+                Reply::Ack(0x83), // 300 mA
+                Reply::Ack(0xa8), // 4000 mA
+                v,
+                i,
+                Reply::Ack(0xa8), // 40 W
+            ]);
+            let adapter = detect(&mut source).unwrap();
+            let cap = adapter.capabilities.unwrap();
+            assert_eq!((cap.vstep_mv, cap.istep_ma), (voltage, current));
+            assert_eq!((voltage.value(), current.value()), (mv, ma));
+            let output = Output::new(adapter, 5_000, 1_000);
+            if mv.is_some() && ma.is_some() {
+                assert!(output.is_ok());
+            } else {
+                assert_eq!(output, Err(RequestError::MissingRatings));
+            }
+        }
+    }
 }
 
 #[test]
@@ -364,6 +446,61 @@ fn corrupt_packets_do_not_fall_back_or_claim_scp() {
     }
 }
 
+// The ACK starts with a three-pulse sync and the data with two. A 3 µs
+// poll reaches the 80 µs centre 1 µs late; an 8 µs sample is still legal.
+// Checking that same deadline again after the sample would reject it.
+#[test]
+fn two_pulse_sync_samples_the_msb_only_once() {
+    let mut source = Source::new([Reply::Ack(0xb8)]);
+    source.sample_us = 8;
+    source.poll_overhead_us = 2;
+    assert_eq!(
+        detect(&mut source).map(|adapter| adapter.type0),
+        Ok(Some(0xb8))
+    );
+    assert_eq!(source.pings, 6);
+    assert_eq!(source.level, None);
+    assert!(!source.contention);
+}
+
+// An interrupt between the last sync delay and the next drive stretches
+// the last pulse. Guard that edge too, but never the 16-UI ping itself.
+#[test]
+fn sync_guard_ends_at_first_bit_or_ping_edge() {
+    let mut source = Source::new([Reply::Ack(0xb8)]);
+    assert!(detect(&mut source).is_ok());
+    // READ 0x7e and its CRC 0x12 use both two- and three-pulse syncs.
+    assert_eq!(source.sync_edges.len(), 4);
+    let mut start = 0;
+    for &(first, end, returned) in &source.sync_edges {
+        assert_eq!(first, start);
+        let edges = &source.command_edges[first..end];
+        assert!(matches!(edges.len(), 3 | 4));
+        assert_eq!(edges.last(), Some(&returned));
+        assert!(edges.windows(2).all(|pair| pair[1] - pair[0] == Q));
+        start = end + 8; // Seven remaining data bits and parity.
+    }
+    assert_eq!(source.sync_edges[3].1, source.command_edges.len());
+}
+
+// Fixed GPIO setup must not stretch each 40 µs sync by another setup
+// time. The three leading pulses run right up to the command's first bit.
+#[test]
+fn command_sync_accounts_for_gpio_setup() {
+    for setup in 0..=4 {
+        let mut source = Source::new([Reply::Ack(0xb8)]);
+        source.drive_us = setup;
+        assert!(detect(&mut source).is_ok());
+        for pair in source.command_edges[..4].windows(2) {
+            assert_eq!(pair[1] - pair[0], Q);
+        }
+    }
+    let mut source = Source::new([]);
+    source.drive_us = 5;
+    assert_eq!(detect(&mut source), Err(Error::LongSync));
+    assert_eq!(source.level, None);
+}
+
 #[test]
 fn absent_or_slow_transport_fails_bounded_and_releases() {
     let mut source = Source::new([]);
@@ -374,11 +511,11 @@ fn absent_or_slow_transport_fails_bounded_and_releases() {
     assert!(source.now < 48_000);
     let mut source = Source::new([]);
     source.sample_us = 9;
-    assert_eq!(detect(&mut source), Err(Error::Timing));
+    assert_eq!(detect(&mut source), Err(Error::SlowSample));
     assert_eq!(source.level, None);
     let mut source = Source::new([]);
     source.stretch_sync = true;
-    assert_eq!(detect(&mut source), Err(Error::Timing));
+    assert_eq!(detect(&mut source), Err(Error::LongSync));
     assert_eq!(source.level, None);
 }
 
@@ -392,8 +529,8 @@ fn controlled_adapter() -> single_wire_protocols::scp::Adapter {
             max_mv: 11_000,
             min_ma: 300,
             max_ma: 3_200,
-            vstep_mv: Some(20),
-            istep_ma: Some(50),
+            vstep_mv: Step::Ack(20),
+            istep_ma: Step::Ack(50),
             max_power_dw: Some(350),
         }),
     }
@@ -525,6 +662,25 @@ fn fcp_detect(source: &mut Source) -> Result<single_wire_protocols::fcp::Adapter
             return Ok(adapter);
         }
     }
+}
+
+// FCP reads the fault latch first, then writes the selected voltage. A
+// local write overrun must not turn into a missing adapter on silent retries.
+#[test]
+fn failed_write_keeps_local_timing_fault_through_silence() {
+    use single_wire_protocols::control::ControlError;
+    use single_wire_protocols::fcp::{Output, Session};
+    let mut source = fcp_source();
+    let adapter = fcp_detect(&mut source).unwrap();
+    let mut session = Session::start(adapter, Output::new(adapter, 9_000).unwrap()).unwrap();
+    session.poll(&mut source).unwrap();
+    source.stretch_sync = true;
+    source.silent_on_retry = true;
+    assert_eq!(
+        session.poll(&mut source),
+        Err(ControlError::Wire(Error::LongSync))
+    );
+    assert_eq!(source.level, None);
 }
 
 // FCP sets a listed voltage, reads it back and only then applies it;
@@ -670,6 +826,94 @@ fn discovery_requires_a_complete_ping_and_does_not_send_a_command() {
     assert_eq!(discovery_ping(&mut source), Err(Error::Timeout));
     assert_eq!(source.level, None);
     assert_eq!(source.pings, 1);
+}
+
+// A valid discovery response can open the first read, not identify a
+// protocol. Its clock sets the gap, and each retry needs a fresh ping.
+#[test]
+fn discovery_opens_exactly_one_checked_read() {
+    use single_wire_protocols::{DiscoveryError, fcp, scp};
+    for ui in [144, 160, 176] {
+        let mut source = Source::new([Reply::Ack(0xb8)]);
+        source.ui = ui;
+        source.sync_us = (ui / 4, ui / 4);
+        let mut scp = scp::Detection::discover(&mut source).unwrap();
+        assert_eq!(source.command_gap, Some(ui + ui / 2));
+        assert_eq!(source.pings, 3);
+        assert_eq!(scp.poll(&mut source).unwrap().unwrap().type0, Some(0xb8));
+        assert!(!source.contention);
+    }
+    let mut source = fcp_source();
+    let mut fcp = fcp::Detection::discover(&mut source).unwrap();
+    assert_eq!(source.commands, [[0x0c, 0x21]]);
+    assert_eq!(source.pings, 3);
+    loop {
+        if let Some(adapter) = fcp.poll(&mut source).unwrap() {
+            assert_eq!(adapter.levels(), [5_200, 9_000, 12_000]);
+            break;
+        }
+    }
+    let mut source = Source::new([Reply::BadCrc; 3]);
+    assert_eq!(
+        scp::Detection::discover(&mut source).unwrap_err(),
+        DiscoveryError::Read(Error::Crc)
+    );
+    assert_eq!(source.pings, 9);
+    assert!(!source.contention);
+    assert_eq!(source.level, None);
+}
+
+#[test]
+fn discovery_distinguishes_silence_from_a_failed_register_exchange() {
+    use single_wire_protocols::{
+        DiscoveryError::{Ping, Read},
+        fcp::Detection,
+    };
+    for (skip_ping, skip_data, expected) in [
+        (Some(1), false, Ping(Error::Timeout)),
+        (Some(2), false, Read(Error::ReplyPingTimeout)),
+        (None, true, Read(Error::DataTimeout)),
+        (Some(0), false, Read(Error::FinalPingTimeout)),
+    ] {
+        let mut source = Source::new([Reply::Ack(2); 3]);
+        source.skip_ping = skip_ping;
+        source.skip_data = skip_data;
+        assert_eq!(Detection::discover(&mut source).unwrap_err(), expected);
+        assert_eq!(source.level, None);
+        if matches!(expected, Ping(_)) {
+            assert_eq!(source.pings, 1);
+            assert_eq!(source.read_bits.len(), 1);
+        }
+    }
+}
+
+// A charger can go silent after the first command. A retry's unanswered
+// opening ping must not erase the original failure or change its address.
+#[test]
+fn read_fault_survives_silent_retries_but_not_a_valid_reply() {
+    use single_wire_protocols::{DiscoveryError, fcp, scp};
+
+    let mut source = Source::new([]);
+    source.skip_ping = Some(2);
+    source.silent_on_retry = true;
+    assert_eq!(
+        scp::Detection::discover(&mut source).unwrap_err(),
+        DiscoveryError::Read(Error::ReplyPingTimeout)
+    );
+    assert_eq!(source.level, None);
+
+    let mut source = Source::new([Reply::Ack(2), Reply::BadCrc]);
+    source.silent_on_retry = true;
+    let mut detector = fcp::Detection::discover(&mut source).unwrap();
+    assert_eq!(detector.next_register(), 0x30);
+    assert_eq!(detector.poll(&mut source), Err(Error::Crc));
+    assert_eq!(detector.next_register(), 0x30);
+    assert_eq!(source.level, None);
+
+    let mut source = Source::new([Reply::BadParity, Reply::Nack]);
+    let detector = scp::Detection::discover(&mut source).unwrap();
+    assert_eq!(detector.next_register(), 0x80);
+    assert_eq!(source.pings, 6);
 }
 
 // The Table B.3 limits apply even at the end of Figure B.6's five-UI

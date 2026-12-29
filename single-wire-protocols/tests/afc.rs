@@ -267,7 +267,7 @@ fn local_timing_failures_survive_later_silent_retries() {
         stall_tx_once: true,
         ..Source::default()
     };
-    assert_eq!(request(&mut source, Voltage::V5), Err(Error::Timing));
+    assert_eq!(request(&mut source, Voltage::V5), Err(Error::LongPulse));
     source.assert_released();
 }
 
@@ -276,7 +276,7 @@ fn receive_preemption_cannot_silently_shift_ping_sample_counts() {
     let mut source = Source::scheduled(16 * UI, UI);
     source.pulses.truncate(1);
     source.stall_rx_once = true;
-    assert_eq!(request(&mut source, Voltage::V5), Err(Error::Timing));
+    assert_eq!(request(&mut source, Voltage::V5), Err(Error::LateSample));
     // Only the three retrying master pings; never send command data based
     // on the first response's shortened, shifted sample count.
     assert_eq!(
@@ -302,14 +302,14 @@ fn transport_and_timing_failures_release_the_line() {
         sample_cost: 9,
         ..Source::default()
     };
-    assert_eq!(request(&mut slow, Voltage::V5), Err(Error::Timing));
+    assert_eq!(request(&mut slow, Voltage::V5), Err(Error::SlowSample));
     slow.assert_released();
 
     let mut stretched = Source::scheduled(16 * UI, UI);
     // No command or closing master ping follows the damaged first sync.
     stretched.pulses.truncate(1);
     stretched.stretch_sync = true;
-    assert_eq!(request(&mut stretched, Voltage::V5), Err(Error::Timing));
+    assert_eq!(request(&mut stretched, Voltage::V5), Err(Error::LongSync));
     stretched.assert_released();
 }
 
@@ -338,6 +338,36 @@ fn reset_uses_a_100_ui_pulse_and_releases_even_after_a_drive_error() {
             ..Source::default()
         };
         assert_eq!(reset(&mut source), Err(Error::Transport(())));
+        source.assert_released();
+    }
+}
+
+// Unlike AFC, Figure B.11 requires an actively low UI after Treset.
+#[test]
+fn scp_fcp_reset_waits_for_idle_and_holds_low_before_release() {
+    use single_wire_protocols::reset_bus;
+
+    let mut source = Source::default();
+    reset_bus(&mut source).unwrap();
+    assert_eq!(
+        source.driven,
+        [
+            (0, None),
+            (RECOVERY, Some(true)),
+            (RECOVERY + RESET, Some(false)),
+            (RECOVERY + RESET + UI, None),
+        ]
+    );
+    let mut busy = Source::default();
+    busy.pulses.push(0..RECOVERY + UI);
+    assert_eq!(reset_bus(&mut busy), Err(Error::Framing));
+    assert_eq!(busy.driven, [(0, None)]);
+    for fail_drive in [1, 2] {
+        let mut source = Source {
+            fail_drive: Some(fail_drive),
+            ..Source::default()
+        };
+        assert_eq!(reset_bus(&mut source), Err(Error::Transport(())));
         source.assert_released();
     }
 }

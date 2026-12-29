@@ -18,7 +18,17 @@ pub mod scp;
 pub mod sniff;
 mod wire;
 
-pub use wire::discovery_ping;
+pub use wire::{discovery_ping, reset_bus};
+
+/// Only a failed opening ping is a reason to keep searching for a link.
+/// Once a complete ping was received, even a failed read ends discovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum DiscoveryError<E> {
+    #[error("discovery ping failed: {0}")]
+    Ping(Error<E>),
+    #[error("first register read failed: {0}")]
+    Read(Error<E>),
+}
 
 /// Nominal bit duration in µs (Appendix B, Table B.4; see [`scp`]).
 pub const UI_US: u32 = 160;
@@ -36,16 +46,41 @@ pub trait Transport {
     fn now_us(&self) -> u32;
     /// Wait at least `us`, without yielding during a transaction.
     fn delay_us(&mut self, us: u32);
+
+    /// Optionally defer interrupts for one SCP/FCP transmit sync: two or
+    /// three quarter-UI pulses through the edge starting the bit or ping.
+    /// Run `send` once and restore normal timing even on an error.
+    fn with_tx_sync<R>(&mut self, send: impl FnOnce(&mut Self) -> R) -> R
+    where
+        Self: Sized,
+    {
+        send(self)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error<E> {
     #[error("single-wire physical transport failed")]
     Transport(E),
+    /// Undifferentiated timing failure from earlier recordings.
     #[error("single-wire timing budget exceeded")]
     Timing,
+    #[error("single-wire input sample took too long")]
+    SlowSample,
+    #[error("single-wire receive sample missed its deadline")]
+    LateSample,
+    #[error("single-wire transmit sync overran its budget")]
+    LongSync,
+    #[error("single-wire transmit bit or ping overran its budget")]
+    LongPulse,
     #[error("single-wire response timeout")]
     Timeout,
+    #[error("no ping after the register command")]
+    ReplyPingTimeout,
+    #[error("register response data timeout")]
+    DataTimeout,
+    #[error("no closing ping after the register response")]
+    FinalPingTimeout,
     #[error("single-wire response ping or sync is invalid")]
     Framing,
     #[error("single-wire response parity is invalid")]
@@ -63,13 +98,29 @@ pub enum Error<E> {
 }
 
 impl<E> Error<E> {
+    /// A local timing failure is not a missing or malformed adapter reply.
+    pub fn is_timing(&self) -> bool {
+        matches!(
+            self,
+            Self::Timing | Self::SlowSample | Self::LateSample | Self::LongSync | Self::LongPulse
+        )
+    }
+
     /// Damaged or unanswered traffic, which the terminal retries (B.3.7.1
     /// and B.3.7.2). A NACK is a valid answer and a transport failure is the
     /// caller's to handle.
     fn is_retryable(&self) -> bool {
-        matches!(
-            self,
-            Self::Timing | Self::Timeout | Self::Framing | Self::Parity | Self::Crc | Self::Ack
-        )
+        self.is_timing()
+            || matches!(
+                self,
+                Self::Timeout
+                    | Self::ReplyPingTimeout
+                    | Self::DataTimeout
+                    | Self::FinalPingTimeout
+                    | Self::Framing
+                    | Self::Parity
+                    | Self::Crc
+                    | Self::Ack
+            )
     }
 }

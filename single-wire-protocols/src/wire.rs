@@ -2,7 +2,7 @@
 //! pings, ¼-UI syncs, MSB-first bytes with odd parity, and CRC-8. AFC only
 //! shares the bounded physical timing helpers and retry policy.
 
-use crate::{Error, Transport, UI_US};
+use crate::{DiscoveryError, Error, Transport, UI_US};
 use crc::{Algorithm, Crc, NoTable};
 
 /// Appendix B.3.7.2 polynomial; zero-initialized, MSB-first CRC profile.
@@ -78,20 +78,71 @@ pub(super) const RECOVERY_UI: u32 = 100;
 /// Read one register, retrying damaged or unanswered transactions.
 /// D− is released after every attempt.
 pub(super) fn read_address<T: Transport>(phy: &mut T, register: u8) -> Result<u8, Error<T::Error>> {
-    retried(phy, |phy| attempt(phy, &[READ, register], true))
+    read(phy, register, None)
+}
+
+/// Reuse the measured opening ping only for the first attempt. After
+/// recovery, every retry needs its own fresh ping exchange.
+pub(super) fn read<T: Transport>(
+    phy: &mut T,
+    register: u8,
+    mut opening: Option<u32>,
+) -> Result<u8, Error<T::Error>> {
+    retried(phy, Report::First, |phy| {
+        attempt(phy, &[READ, register], true, opening.take())
+    })
+}
+
+/// Run the first read in the same timing window as the discovery ping.
+/// An unanswered or malformed ping consumes just one discovery attempt.
+pub(super) fn discover<T: Transport, D>(
+    phy: &mut T,
+    first_read: impl FnOnce(&mut T, u32) -> Result<D, Error<T::Error>>,
+) -> Result<D, DiscoveryError<T::Error>> {
+    match exchange_ping(phy) {
+        Ok(ui) => first_read(phy, ui).map_err(DiscoveryError::Read),
+        Err(error) => {
+            phy.drive(None)
+                .map_err(|e| DiscoveryError::Ping(Error::Transport(e)))?;
+            Err(DiscoveryError::Ping(error))
+        }
+    }
+}
+
+pub(super) enum Report {
+    First,
+    Last,
 }
 
 pub(super) fn retried<T: Transport, R>(
     phy: &mut T,
+    report: Report,
     mut attempt: impl FnMut(&mut T) -> Result<R, Error<T::Error>>,
 ) -> Result<R, Error<T::Error>> {
+    // A silent retry must not hide a local timing failure. For register
+    // reads also keep the first communication fault; success, NACK and
+    // transport errors always win.
+    let mut first = None;
     for _ in 1..ATTEMPTS {
         match attempt(phy) {
-            Err(error) if error.is_retryable() => phy.delay_us(RECOVERY_UI * UI_US),
+            Err(error) if error.is_retryable() => {
+                if error.is_timing() || (matches!(report, Report::First) && first.is_none()) {
+                    first = Some(error);
+                }
+                phy.delay_us(RECOVERY_UI * UI_US);
+            }
             result => return result,
         }
     }
-    attempt(phy)
+    match attempt(phy) {
+        Err(Error::Timeout) => Err(first.unwrap_or(Error::Timeout)),
+        Err(error)
+            if matches!(report, Report::First) && error.is_retryable() && !error.is_timing() =>
+        {
+            Err(first.unwrap_or(error))
+        }
+        result => result,
+    }
 }
 
 /// Write one or two registers, retrying damaged or unanswered transactions
@@ -105,9 +156,12 @@ pub(super) fn write<T: Transport>(
     value: &[u8],
 ) -> Result<(), Error<T::Error>> {
     match value {
-        [byte] => retried(phy, |phy| attempt(phy, &[WRITE, register, *byte], false)).map(|_| ()),
-        [high, low] => retried(phy, |phy| {
-            attempt(phy, &[MULTI_WRITE, register, 2, *high, *low], false)
+        [byte] => retried(phy, Report::Last, |phy| {
+            attempt(phy, &[WRITE, register, *byte], false, None)
+        })
+        .map(|_| ()),
+        [high, low] => retried(phy, Report::Last, |phy| {
+            attempt(phy, &[MULTI_WRITE, register, 2, *high, *low], false, None)
         })
         .map(|_| ()),
         // All callers are internal and use one- or two-byte control registers.
@@ -115,13 +169,17 @@ pub(super) fn write<T: Transport>(
     }
 }
 
-fn attempt<T: Transport>(phy: &mut T, command: &[u8], read: bool) -> Result<u8, Error<T::Error>> {
+fn attempt<T: Transport>(
+    phy: &mut T,
+    command: &[u8],
+    read: bool,
+    opening: Option<u32>,
+) -> Result<u8, Error<T::Error>> {
     let packet = command
         .iter()
         .copied()
         .chain(core::iter::once(CRC.checksum(command)));
-    let result =
-        transaction(phy, packet, |phy, ui| receive(phy, ui, read)).and_then(|reply| reply.value());
+    let result = transaction(phy, packet, read, opening).and_then(|reply| reply.value());
     phy.drive(None).map_err(Error::Transport)?;
     result
 }
@@ -129,27 +187,38 @@ fn attempt<T: Transport>(phy: &mut T, command: &[u8], read: bool) -> Result<u8, 
 /// Figures B.18 and B.19: ping exchange, command, ping exchange, reply,
 /// ping exchange. A complete reply is checked only after the closing
 /// exchange, so a parity or CRC failure still leaves the bus idle.
-fn transaction<T: Transport, R>(
+fn transaction<T: Transport>(
     phy: &mut T,
     packet: impl IntoIterator<Item = u8>,
-    receive: impl FnOnce(&mut T, u32) -> Result<R, Error<T::Error>>,
-) -> Result<R, Error<T::Error>> {
-    let ui = exchange_ping(phy)?;
+    read: bool,
+    opening: Option<u32>,
+) -> Result<Reply, Error<T::Error>> {
+    let ui = match opening {
+        Some(ui) => ui,
+        None => exchange_ping(phy)?,
+    };
     // Use the middle of the 1–2 UI terminal request window (Figure
     // B.12), clear of the charger's driven-low UI even with edge jitter.
     phy.delay_us(ui + ui / 2);
     send(phy, packet)?;
-    let ui = exchange_ping(phy)?;
-    let reply = receive(phy, ui)?;
+    let ui = finish_ping(phy).map_err(timeout_at(Error::ReplyPingTimeout))?;
+    let reply = receive(phy, ui, read).map_err(timeout_at(Error::DataTimeout))?;
     phy.delay_us(ui + ui / 2);
-    let ui = exchange_ping(phy)?;
+    let ui = exchange_ping(phy).map_err(timeout_at(Error::FinalPingTimeout))?;
     // Respect the charger's final active-low interval and idle settle.
     phy.delay_us(SETTLE_UI * ui);
     Ok(reply)
 }
 
-/// Send the packet, ending with the sync that leads into the terminal ping
-/// (Figures B.8–B.10).
+fn timeout_at<E>(stage: Error<E>) -> impl FnOnce(Error<E>) -> Error<E> {
+    |error| match error {
+        Error::Timeout => stage,
+        other => other,
+    }
+}
+
+/// Send the packet through the high part of the terminal ping. Its leading
+/// edge completes the last sync (Figures B.8–B.10).
 fn send<T: Transport>(
     phy: &mut T,
     packet: impl IntoIterator<Item = u8>,
@@ -157,14 +226,14 @@ fn send<T: Transport>(
     // The bus is low after the charger's active-low interval.
     let mut previous = false;
     for byte in packet {
-        sync(phy, previous, byte & 0x80 != 0)?;
-        for bit in (0..8).rev() {
+        sync_then_hold(phy, previous, byte & 0x80 != 0, UI_US)?;
+        for bit in (0..7).rev() {
             hold(phy, byte & (1 << bit) != 0, UI_US)?;
         }
         previous = parity_bit(byte);
         hold(phy, previous, UI_US)?;
     }
-    sync(phy, previous, true)
+    sync_then_hold(phy, previous, true, PING_UI * UI_US)
 }
 
 /// A complete charger reply, checked once the bus is idle again.
@@ -239,20 +308,37 @@ pub fn discovery_ping<T: Transport>(phy: &mut T) -> Result<(), Error<T::Error>> 
     Ok(())
 }
 
-/// Send the terminal ping and return the UI measured from the charger's.
-fn exchange_ping<T: Transport>(phy: &mut T) -> Result<u32, Error<T::Error>> {
-    let end = ping(phy)?;
-    let start = wait_level(phy, true, end + RESPONSE_US)?;
-    ping_end(phy, start)
+/// Reset an unresponsive SCP/FCP link (B.3.4, Figure B.11), not the
+/// connection. The caller must check default VBUS and idle lines first,
+/// then verify them again before starting a fresh detector. This does not
+/// establish a link or confirm the output. Never use during output control.
+pub fn reset_bus<T: Transport>(phy: &mut T) -> Result<(), Error<T::Error>> {
+    // Table B.4: Treset in UI, followed by one actively low UI (Tfc_low).
+    const RESET_UI: u32 = 100;
+    phy.drive(None).map_err(Error::Transport)?;
+    // Allow even an interrupted response to finish before driving D−.
+    phy.delay_us(RECOVERY_UI * UI_US);
+    if sample(phy)? {
+        return Err(Error::Framing);
+    }
+    let result = hold(phy, true, RESET_UI * UI_US).and_then(|()| hold(phy, false, UI_US));
+    phy.drive(None).map_err(Error::Transport)?;
+    result
 }
 
-fn ping<T: Transport>(phy: &mut T) -> Result<u32, Error<T::Error>> {
+/// Send the terminal ping and return the UI measured from the charger's.
+fn exchange_ping<T: Transport>(phy: &mut T) -> Result<u32, Error<T::Error>> {
     hold(phy, true, PING_UI * UI_US)?;
+    finish_ping(phy)
+}
+
+fn finish_ping<T: Transport>(phy: &mut T) -> Result<u32, Error<T::Error>> {
     let end = phy.now_us();
     // Appendix B requires one UI actively low before releasing the bus.
     hold(phy, false, UI_US)?;
     phy.drive(None).map_err(Error::Transport)?;
-    Ok(end)
+    let start = wait_level(phy, true, end + RESPONSE_US)?;
+    ping_end(phy, start)
 }
 
 /// Wait for a charger ping that began at `start` to end, check its width
@@ -273,11 +359,33 @@ fn ping_end<T: Transport>(phy: &mut T, start: u32) -> Result<u32, Error<T::Error
 
 /// Appendix B.3.3: drive at least three edges between `previous` (the bus
 /// level, or the last parity bit) and the `next` level.
-fn sync<T: Transport>(phy: &mut T, previous: bool, next: bool) -> Result<(), Error<T::Error>> {
-    hold(phy, !previous, UI_US / 4)?;
-    hold(phy, previous, UI_US / 4)?;
-    if previous == next {
+fn sync_then_hold<T: Transport>(
+    phy: &mut T,
+    previous: bool,
+    next: bool,
+    us: u32,
+) -> Result<(), Error<T::Error>> {
+    let (before, driven) = phy.with_tx_sync(|phy| {
         hold(phy, !previous, UI_US / 4)?;
+        hold(phy, previous, UI_US / 4)?;
+        if previous == next {
+            hold(phy, !previous, UI_US / 4)?;
+        }
+        // A pending interrupt must not lengthen the last quarter UI.
+        let before = phy.now_us();
+        phy.drive(Some(next)).map_err(Error::Transport)?;
+        let driven = phy.now_us();
+        if driven.saturating_sub(before) > UI_US / 4 / TX_TOLERANCE_DIVISOR {
+            return Err(Error::LongSync);
+        }
+        Ok((before, driven))
+    })?;
+    // Service deferred work inside the following bit or ping, not on top
+    // of it. This interval starts only once the GPIO drive has completed.
+    let deferred = phy.now_us().saturating_sub(driven);
+    phy.delay_us(us.saturating_sub(deferred));
+    if phy.now_us().saturating_sub(before) > us + us / TX_TOLERANCE_DIVISOR {
+        return Err(Error::LongPulse);
     }
     Ok(())
 }
@@ -318,9 +426,15 @@ fn receive_byte<T: Transport>(
     previous: bool,
     ui: u32,
 ) -> Result<(u8, bool), Error<T::Error>> {
-    let (start, _) = receive_sync(phy, previous, ui)?;
-    let mut byte = 0;
-    for index in 0..8 {
+    let (start, level) = receive_sync(phy, previous, ui)?;
+    // After two pulses the sync discriminator already sampled the MSB
+    // at its centre. After three it sampled early, so wait for bit zero.
+    let (mut byte, next) = if level != previous {
+        (u8::from(level), 1)
+    } else {
+        (0, 0)
+    };
+    for index in next..8 {
         wait_until(phy, start + ui * index + ui / 2)?;
         byte = (byte << 1) | u8::from(sample(phy)?);
     }
@@ -335,7 +449,7 @@ pub(super) fn sample<T: Transport>(phy: &mut T) -> Result<bool, Error<T::Error>>
     let before = phy.now_us();
     let high = phy.sample().map_err(Error::Transport)?;
     if phy.now_us().saturating_sub(before) > SAMPLE_MAX_US {
-        return Err(Error::Timing);
+        return Err(Error::SlowSample);
     }
     Ok(high)
 }
@@ -348,7 +462,7 @@ pub(super) fn wait_until<T: Transport>(phy: &mut T, deadline: u32) -> Result<(),
     }
     // A pause can occur inside the wait, not only before it starts.
     if phy.now_us() > deadline + SAMPLE_MAX_US {
-        return Err(Error::Timing);
+        return Err(Error::LateSample);
     }
     Ok(())
 }
@@ -375,10 +489,24 @@ fn wait_level<T: Transport>(
 pub(super) fn hold<T: Transport>(phy: &mut T, high: bool, us: u32) -> Result<(), Error<T::Error>> {
     let before = phy.now_us();
     phy.drive(Some(high)).map_err(Error::Transport)?;
-    phy.delay_us(us);
-    let allowed = us + us / TX_TOLERANCE_DIVISOR;
-    if phy.now_us().saturating_sub(before) > allowed {
-        return Err(Error::Timing);
+    let slack = us / TX_TOLERANCE_DIVISOR;
+    let sync = us == UI_US / 4;
+    // Time a short sync from the drive call, not its return. With fixed
+    // GPIO latency this avoids adding that latency to every pulse. Never
+    // spend more than the 4 µs slack, even if the edge was at the very
+    // end of drive(). Bits, pings and resets keep their full hold time.
+    let setup = if sync {
+        phy.now_us().saturating_sub(before)
+    } else {
+        0
+    };
+    phy.delay_us(us - setup.min(slack));
+    if setup > slack || phy.now_us().saturating_sub(before) > us + slack {
+        return Err(if sync {
+            Error::LongSync
+        } else {
+            Error::LongPulse
+        });
     }
     Ok(())
 }

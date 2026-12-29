@@ -22,7 +22,7 @@
 //! A ping alone is not SCP identification. Only a valid register response
 //! identifying a programmable adapter produces [`Adapter`].
 
-use crate::{Error, Transport, wire};
+use crate::{DiscoveryError, Error, Transport, wire};
 
 pub mod control;
 
@@ -70,6 +70,27 @@ impl Modes {
     }
 }
 
+/// One adjustment-step register (Table B.19). Keep the entire reply byte:
+/// both 0x00 and 0x80 have a zero mantissa, but neither is a NACK.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Ack(u8),
+    Nack,
+    /// A previously decoded size without a register reply. Zero means unknown.
+    Decoded(u16),
+}
+
+impl Step {
+    /// Only a positive step, in mV or mA, can authorize an adjustment.
+    pub fn value(self) -> Option<u16> {
+        match self {
+            Self::Ack(byte) => decode_step(byte),
+            Self::Nack | Self::Decoded(0) => None,
+            Self::Decoded(value) => Some(value),
+        }
+    }
+}
+
 /// Read-only output voltage, current, step and power ratings (Table B.19).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Capabilities {
@@ -77,8 +98,8 @@ pub struct Capabilities {
     pub max_mv: u16,
     pub min_ma: u16,
     pub max_ma: u16,
-    pub vstep_mv: Option<u16>,
-    pub istep_ma: Option<u16>,
+    pub vstep_mv: Step,
+    pub istep_ma: Step,
     /// Rated maximum output power in 0.1 W (deciwatts), register `0x90`.
     pub max_power_dw: Option<u16>,
 }
@@ -160,17 +181,48 @@ impl Detection {
                 max_mv: 0,
                 min_ma: 0,
                 max_ma: 0,
-                vstep_mv: None,
-                istep_ma: None,
+                vstep_mv: Step::Decoded(0),
+                istep_ma: Step::Decoded(0),
                 max_power_dw: None,
             },
         }
+    }
+
+    /// Address the next poll will read, for reporting a failed transaction.
+    pub fn next_register(&self) -> u8 {
+        self.next as u8
     }
 
     /// Whether the adapter has answered a read, even with a NACK.
     /// A discovery ping alone does not count.
     pub fn answered(&self) -> bool {
         self.next != Register::Type0
+    }
+
+    /// Try one discovery ping and use its response to start the first
+    /// register read immediately. Continue with [`Self::poll`] on success.
+    pub fn discover<T: Transport>(phy: &mut T) -> Result<Self, DiscoveryError<T::Error>> {
+        wire::discover(phy, |phy, ui| {
+            let mut detection = Self::new();
+            detection.read_first(phy, Some(ui))?;
+            Ok(detection)
+        })
+    }
+
+    fn read_first<T: Transport>(
+        &mut self,
+        phy: &mut T,
+        opening: Option<u32>,
+    ) -> Result<(), Error<T::Error>> {
+        self.type0 = optional(wire::read(phy, Register::Type0 as u8, opening))?;
+        self.next = match self.type0.and_then(Modes::from_type0) {
+            Some(modes) => {
+                self.modes = modes;
+                Register::MinVout
+            }
+            None => Register::Type1,
+        };
+        Ok(())
     }
 
     /// Read the next register: `Some` once the adapter is identified and
@@ -180,14 +232,8 @@ impl Detection {
         let cap = &mut self.cap;
         self.next = match register {
             Register::Type0 => {
-                self.type0 = read_optional(phy, register)?;
-                match self.type0.and_then(Modes::from_type0) {
-                    Some(modes) => {
-                        self.modes = modes;
-                        Register::MinVout
-                    }
-                    None => Register::Type1,
-                }
+                self.read_first(phy, None)?;
+                return Ok(None);
             }
             // Legacy identification: Type1 (`0x80`) flags type-B and
             // `LegacyType` (`0x81`) confirms it. A NACK of either is an
@@ -252,11 +298,11 @@ impl Detection {
                 Register::VStep
             }
             Register::VStep => {
-                cap.vstep_mv = read_optional(phy, register)?.and_then(decode_step);
+                cap.vstep_mv = read_optional(phy, register)?.map_or(Step::Nack, Step::Ack);
                 Register::IStep
             }
             Register::IStep => {
-                cap.istep_ma = read_optional(phy, register)?.and_then(decode_step);
+                cap.istep_ma = read_optional(phy, register)?.map_or(Step::Nack, Step::Ack);
                 Register::MaxPower
             }
             Register::MaxPower => {
@@ -282,7 +328,11 @@ fn read_optional<T: Transport>(
     phy: &mut T,
     register: Register,
 ) -> Result<Option<u8>, Error<T::Error>> {
-    match wire::read_address(phy, register as u8) {
+    optional(wire::read_address(phy, register as u8))
+}
+
+fn optional<E>(result: Result<u8, Error<E>>) -> Result<Option<u8>, Error<E>> {
+    match result {
         Ok(value) => Ok(Some(value)),
         Err(Error::Nack) => Ok(None),
         Err(error) => Err(error),

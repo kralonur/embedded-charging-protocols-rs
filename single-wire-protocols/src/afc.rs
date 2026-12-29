@@ -77,22 +77,15 @@ pub fn request<T: Transport>(phy: &mut T, voltage: Voltage) -> Result<(), Error<
     // Preserve evidence across retries: a later timeout must not turn a
     // damaged/partial exchange into a claim that the charger was silent.
     let mut answered = false;
-    let mut timing_failed = false;
-    wire::retried(phy, |phy| {
+    let result = wire::retried(phy, wire::Report::Last, |phy| {
         let result = exchange(phy, voltage.byte(), &mut answered);
         phy.drive(None).map_err(Error::Transport)?;
-        match result {
-            Err(Error::Timing) => {
-                // A local timing failure is not evidence of an adapter
-                // response; later silence must not disguise its cause.
-                timing_failed = true;
-                Err(Error::Timing)
-            }
-            Err(Error::Timeout) if timing_failed => Err(Error::Timing),
-            Err(Error::Timeout) if answered => Err(Error::Framing),
-            result => result,
-        }
-    })
+        result
+    });
+    match result {
+        Err(Error::Timeout) if answered => Err(Error::Framing),
+        result => result,
+    }
 }
 
 /// Return to the default output using the reference driver's 100-UI reset

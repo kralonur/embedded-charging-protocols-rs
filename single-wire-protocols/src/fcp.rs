@@ -4,7 +4,7 @@
 //! <https://github.com/Huawei-Dev/android_kernel_huawei_kirin970/blob/f99bc558da4d80203fe5a50143f244b27faab1d2/drivers/hwpower/cc_protocol/adapter_protocol/adapter_protocol_fcp/adapter_protocol_fcp.c>.
 
 use crate::control::{ControlError, RequestError};
-use crate::{Error, Transport, wire};
+use crate::{DiscoveryError, Error, Transport, wire};
 
 /// `FCP_PROTOCOL_DISCRETE_CAPABILOTIES0`: the index of the highest output
 /// voltage register; the driver rejects values above 2 (5 V, 9 V, 12 V).
@@ -89,37 +89,66 @@ impl Detection {
         }
     }
 
+    /// Address the next poll will read, for reporting a failed transaction.
+    pub fn next_register(&self) -> u8 {
+        match self.capability {
+            None => CAPABILITIES,
+            Some(last) if self.len <= usize::from(last) => OUTPUT_V0 + self.len as u8,
+            Some(_) => MAX_POWER,
+        }
+    }
+
     /// Whether the adapter has answered a read, even with a NACK.
     /// A discovery ping alone does not count.
     pub fn answered(&self) -> bool {
         self.capability.is_some()
     }
 
-    pub fn poll<T: Transport>(&mut self, phy: &mut T) -> Result<Option<Adapter>, Error<T::Error>> {
-        let Some(capability) = self.capability else {
-            let capability = match wire::read_address(phy, CAPABILITIES) {
-                Err(Error::Nack) => {
-                    // A NACK is still an answer.
-                    self.capability = Some(0);
-                    return Err(Error::NotFcp);
-                }
-                result => result?,
-            };
-            self.capability = Some(capability);
-            if capability > MAX_CAPABILITY {
+    /// Try one discovery ping and use its response to start the first
+    /// register read immediately. Continue with [`Self::poll`] on success.
+    pub fn discover<T: Transport>(phy: &mut T) -> Result<Self, DiscoveryError<T::Error>> {
+        wire::discover(phy, |phy, ui| {
+            let mut detection = Self::new();
+            detection.read_first(phy, Some(ui))?;
+            Ok(detection)
+        })
+    }
+
+    fn read_first<T: Transport>(
+        &mut self,
+        phy: &mut T,
+        opening: Option<u32>,
+    ) -> Result<(), Error<T::Error>> {
+        let capability = match wire::read(phy, CAPABILITIES, opening) {
+            Err(Error::Nack) => {
+                // A NACK is still an answer.
+                self.capability = Some(0);
                 return Err(Error::NotFcp);
             }
-            return Ok(None);
+            result => result?,
         };
-        if self.len <= usize::from(capability) {
-            self.levels[self.len] = match wire::read_address(phy, OUTPUT_V0 + self.len as u8) {
+        self.capability = Some(capability);
+        if capability > MAX_CAPABILITY {
+            return Err(Error::NotFcp);
+        }
+        Ok(())
+    }
+
+    pub fn poll<T: Transport>(&mut self, phy: &mut T) -> Result<Option<Adapter>, Error<T::Error>> {
+        let register = self.next_register();
+        if register == CAPABILITIES {
+            self.read_first(phy, None)?;
+            return Ok(None);
+        }
+        if register != MAX_POWER {
+            self.levels[self.len] = match wire::read_address(phy, register) {
                 Err(Error::Nack) => return Err(Error::NotFcp),
                 result => u16::from(result?) * STEP_MV,
             };
             self.len += 1;
             return Ok(None);
         }
-        let max_power_mw = match wire::read_address(phy, MAX_POWER) {
+        let max_power_mw = match wire::read_address(phy, register) {
             Err(Error::Nack) => None,
             result => Some(u32::from(result?) * MAX_POWER_STEP_MW).filter(|mw| *mw > 0),
         };
