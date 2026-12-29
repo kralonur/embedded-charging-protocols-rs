@@ -5,8 +5,9 @@
 //! Wire reference: public draft “移动通信终端快速充电技术要求和测试方法”,
 //! Appendix B: B.2–B.5 (160 µs UI, sync, odd parity and CRC-8/0x39) and the
 //! B.9 type-B command tables:
-//! <https://qxb-img-osscache.qixin.com/standards/cffee4628ca228767edbc6482c25ca32.pdf>.
-//! This draft is a reference, not a claim of certification.
+//! <https://hbba.sacinfo.org.cn/portal/online/12bebc74402d9eced9cc0440ef6e4f87f204873b3c79b0816c27ef88a54f8416>.
+//! The registry lists YD/T 3815-2021; its download is marked 报批稿
+//! (approval draft), not evidence of certification.
 //!
 //! Cross-checked against Huawei's public kernel sources at commit
 //! `f99bc558da4d80203fe5a50143f244b27faab1d2`:
@@ -166,8 +167,8 @@ impl Detection {
         }
     }
 
-    /// Whether the adapter has answered a read, even with a NACK: a timeout
-    /// before then means no SCP adapter is listening.
+    /// Whether the adapter has answered a read, even with a NACK.
+    /// A discovery ping alone does not count.
     pub fn answered(&self) -> bool {
         self.next != Register::Type0
     }

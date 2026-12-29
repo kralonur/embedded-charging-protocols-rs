@@ -9,13 +9,23 @@ the output measurement and every decision to keep or end an output.
 
 ## Entry
 
-Before the first read the caller completes BC1.2 entry (D+ held at 0.6 V
-until the charger opens its D+/D− short and D− falls), then raises D+ to the SCP
-detection level, 2.6–3.0 V (Appendix B, Table B.2), and waits the 40–80 ms
-`Tvdp_src_on` (Table B.4). It checks both line levels and that VBUS is still
-at 5 V before reading. FCP uses the same entry. AFC keeps D+ at 0.6 V after
-BC1.2 entry instead of raising it. AFC uses its explicit reset pulse on
-shutdown; releasing D+ alone is not assumed to restore its default output.
+Complete BC1.2 entry first: hold D+ at 0.6 V until the charger opens its
+D+/D− short and D− falls. Check both lines and default VBUS before sending.
+[NXP, slide 22](https://community.nxp.com/pwmxy87654/attachments/pwmxy87654/ftf2016/7/1/MHW-N1922%20Smart%20USB%20Fast%20Charging%20Products.pdf)
+describes holding D+ at 0.6 V for this family of protocols. The
+[approval draft](https://hbba.sacinfo.org.cn/portal/online/12bebc74402d9eced9cc0440ef6e4f87f204873b3c79b0816c27ef88a54f8416)
+also lists a 2.6–3.0 V SCP detection source (Table B.2). Neither source
+specifies alternating levels. Keep D+ stable once the charger responds.
+
+For SCP and FCP, `discovery_ping` sends one standalone ping, **not** a
+register command (B.3.2). The caller owns the retry schedule.
+[Huawei's driver](https://github.com/Huawei-Dev/android_kernel_huawei_kirin970/blob/f99bc558da4d80203fe5a50143f244b27faab1d2/drivers/hwpower/cc_hardware_ic/switch_capacitor/sc8545/sc8545_protocol.c#L416-L450)
+waits 82 ms before each group of five and checks status after 10 ms per
+attempt. Its [header](https://github.com/Huawei-Dev/android_kernel_huawei_kirin970/blob/f99bc558da4d80203fe5a50143f244b27faab1d2/drivers/hwpower/cc_hardware_ic/switch_capacitor/sc8545/sc8545_protocol.h#L25-L30)
+limits discovery to 15 attempts. Stop on a valid ping, then use the
+protocol-specific detector: only checked register replies identify the
+protocol. Do not use this discovery sequence for AFC. AFC uses its own
+reset pulse on shutdown; releasing D+ alone does not prove default output.
 
 ## Transport
 
@@ -29,6 +39,12 @@ shutdown; releasing D+ alone is not assumed to restore its default output.
   waits at least the given time.
 - A read takes about 30 ms and must not be preempted for more than a few µs.
   Damaged or unanswered reads get up to three attempts, 100 UI apart.
+- Tables B.3/B.4 specify 144–176 µs per bit (UI) and 2304–2816 µs per
+  16-UI ping. The 23% receiver clock tolerance is not a new pulse range.
+  Allow up to 17 µs of timestamp uncertainty (two samples and the gap
+  between them), derive the clock from the ping, and
+  wait through five UI on the slowest clock for a response (Figure B.6).
+  The terminal requests the bus halfway into the 1–2 UI window (Figure B.12).
 
 ## Detection
 
@@ -43,7 +59,8 @@ that driver's constants, not its platform-specific `ndelay` compensation.
 Late receive samples fail with `Timing`; later silence must not relabel a
 local timing failure as an invalid adapter ping.
 `NotScp` and `NotFcp` mean the charger answered without the protocol. A
-`Timeout` before `answered()` means nothing listened. Any other error leaves
+`Timeout` before `answered()` means the first read did not complete. It does
+not tell whether a charger answered a discovery ping. Other errors leave
 support undetermined.
 
 ## Output sessions

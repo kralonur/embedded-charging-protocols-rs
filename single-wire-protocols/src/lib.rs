@@ -18,11 +18,13 @@ pub mod scp;
 pub mod sniff;
 mod wire;
 
+pub use wire::discovery_ping;
+
 /// Nominal bit duration in µs (Appendix B, Table B.4; see [`scp`]).
 pub const UI_US: u32 = 160;
 
-/// Exclusive bidirectional digital data line. The PHY holds D+ at the SCP/FCP
-/// detection level, or at 0.6 V for AFC, and maps logical data onto D−.
+/// Exclusive bidirectional digital data line, mapped onto D−. The caller
+/// owns BC1.2 entry and keeps D+ stable during discovery and communication.
 /// Clocks must be monotonic; drive/sample operations must be bounded and
 /// fast enough to resolve 40 µs sync.
 pub trait Transport {

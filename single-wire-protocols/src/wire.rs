@@ -36,15 +36,18 @@ const ACK_LEN: usize = 3;
 const NACK_LEN: usize = 2;
 /// Ping length in UI: Table B.4 `Tp-MT/16/Tb-MT`.
 pub(super) const PING_UI: u32 = 16;
-/// Charger ping response window and the wait before declaring a failure,
-/// in UI (Figure B.6 and Table B.4 `Twait_f`).
-const RESPONSE_UI: u32 = 5;
+/// Accepted bit and ping lengths in µs (Tables B.3/B.4, Tb-ST, Tp-MR).
+/// The separate TUI-R clock tolerance does not widen these absolute limits.
+const UI_MIN_US: u32 = 144;
+const UI_MAX_US: u32 = 176;
+pub(super) const PING_MIN_US: u32 = PING_UI * UI_MIN_US;
+pub(super) const PING_MAX_US: u32 = PING_UI * UI_MAX_US;
+/// Figure B.6 and Table B.4 (Twait_f, Tsreq): wait through the end of
+/// five UI on the slowest clock, allowing for edge timestamp delay.
+const RESPONSE_US: u32 = 5 * UI_MAX_US + EDGE_US;
 /// Idle UI after the closing ping exchange, within Table B.4's 1–5 UI
 /// transaction interval `Twait`.
 const SETTLE_UI: u32 = 4;
-/// Received ping duration in µs (Table B.4 `Tp-MR`).
-pub(super) const PING_MIN_US: u32 = 2_304;
-pub(super) const PING_MAX_US: u32 = 2_816;
 /// Transmit timing may run 10% long: Table B.4 `Tb-MT` 144–176 µs,
 /// `Tb/4-MT` 36–44 µs and `Tp-MT` 2304–2816 µs around the nominal value.
 /// Overhead may stretch a ping, never a sync by more than 4 µs.
@@ -59,12 +62,17 @@ const SAMPLE_MAX_US: u32 = 8;
 const SYNC_MIN_US: u32 = UI_US / 8;
 /// Polling step in µs. Implementation choice for sub-sync edge timestamps.
 const POLL_US: u32 = 1;
+/// Worst-case edge timestamp delay in µs: the level can change just
+/// after capture, before the old sample returns. Allow its remainder,
+/// the polling gap and the new sample. Only one edge can shorten or
+/// lengthen a measured width by this much.
+const EDGE_US: u32 = 2 * SAMPLE_MAX_US + POLL_US;
 /// Attempts per transaction. Huawei's `SC8545_SCP_RETRY_TIME` and Samsung's
 /// AFC `AFC_COMM_CNT` both make three attempts in total.
 const ATTEMPTS: u32 = 3;
 /// Released-bus UI before another attempt. Longer than the most a failed
 /// read can leave the charger sending: ping, low UI, three bytes with sync
-/// (9¾ UI each), end sync, ping and low UI, about 64 UI.
+/// (9¾ UI each), end sync, ping and low UI, about 64 UI at up to 176 µs.
 pub(super) const RECOVERY_UI: u32 = 100;
 
 /// Read one register, retrying damaged or unanswered transactions.
@@ -127,12 +135,13 @@ fn transaction<T: Transport, R>(
     receive: impl FnOnce(&mut T, u32) -> Result<R, Error<T::Error>>,
 ) -> Result<R, Error<T::Error>> {
     let ui = exchange_ping(phy)?;
-    // The charger drives the bus low for one UI after its ping.
-    phy.delay_us(ui);
+    // Use the middle of the 1–2 UI terminal request window (Figure
+    // B.12), clear of the charger's driven-low UI even with edge jitter.
+    phy.delay_us(ui + ui / 2);
     send(phy, packet)?;
     let ui = exchange_ping(phy)?;
     let reply = receive(phy, ui)?;
-    phy.delay_us(ui);
+    phy.delay_us(ui + ui / 2);
     let ui = exchange_ping(phy)?;
     // Respect the charger's final active-low interval and idle settle.
     phy.delay_us(SETTLE_UI * ui);
@@ -219,10 +228,21 @@ pub(super) fn parity_bit(byte: u8) -> bool {
     byte.count_ones().is_multiple_of(2)
 }
 
+/// One SCP/FCP link discovery attempt (B.3.2). Send no command and leave
+/// D− released. The caller spaces attempts and checks the lines between
+/// them. A valid ping establishes presence, not protocol support.
+pub fn discovery_ping<T: Transport>(phy: &mut T) -> Result<(), Error<T::Error>> {
+    let result = exchange_ping(phy);
+    phy.drive(None).map_err(Error::Transport)?;
+    let ui = result?;
+    phy.delay_us(SETTLE_UI * ui);
+    Ok(())
+}
+
 /// Send the terminal ping and return the UI measured from the charger's.
 fn exchange_ping<T: Transport>(phy: &mut T) -> Result<u32, Error<T::Error>> {
     let end = ping(phy)?;
-    let start = wait_level(phy, true, end + RESPONSE_UI * UI_US)?;
+    let start = wait_level(phy, true, end + RESPONSE_US)?;
     ping_end(phy, start)
 }
 
@@ -238,12 +258,17 @@ fn ping<T: Transport>(phy: &mut T) -> Result<u32, Error<T::Error>> {
 /// Wait for a charger ping that began at `start` to end, check its width
 /// and derive the receive UI from it.
 fn ping_end<T: Transport>(phy: &mut T, start: u32) -> Result<u32, Error<T::Error>> {
-    let end = wait_level(phy, false, start + PING_MAX_US)?;
-    let width = end.saturating_sub(start);
-    if !(PING_MIN_US..=PING_MAX_US).contains(&width) {
+    let end = match wait_level(phy, false, start + PING_MAX_US + EDGE_US) {
+        // The pulse began but never fell in time. It was not silence.
+        Err(Error::Timeout) => return Err(Error::Framing),
+        result => result?,
+    };
+    let width = end - start;
+    if width < PING_MIN_US - EDGE_US {
         return Err(Error::Framing);
     }
-    Ok(width / PING_UI)
+    // Round to the nearest UI and keep observation jitter out of the clock.
+    Ok(((width + PING_UI / 2) / PING_UI).clamp(UI_MIN_US, UI_MAX_US))
 }
 
 /// Appendix B.3.3: drive at least three edges between `previous` (the bus
@@ -260,26 +285,26 @@ fn sync<T: Transport>(phy: &mut T, previous: bool, next: bool) -> Result<(), Err
 /// Decode a two or three ¼-UI sync and return where the next bit starts
 /// and its level. The level half a UI after the third edge tells a long
 /// first bit apart from a third sync pulse; a third pulse is assumed as
-/// long as the measured second, so short pulses do not shift the bit grid.
+/// long as the measured first, which has the same level: slow edges make
+/// the high and the low pulses differ. Any pulse under half a UI is a sync.
 fn receive_sync<T: Transport>(
     phy: &mut T,
     previous: bool,
     ui: u32,
 ) -> Result<(u32, bool), Error<T::Error>> {
-    let quarter = ui / 4;
-    let first = wait_level(phy, !previous, phy.now_us() + RESPONSE_UI * ui)?;
-    let second = wait_level(phy, previous, first + quarter + SAMPLE_MAX_US)?;
+    let first = wait_level(phy, !previous, phy.now_us() + RESPONSE_US)?;
+    let second = wait_level(phy, previous, first + ui / 2)?;
     if second - first < SYNC_MIN_US {
         return Err(Error::Framing);
     }
-    let third = wait_level(phy, !previous, second + quarter + SAMPLE_MAX_US)?;
+    let third = wait_level(phy, !previous, second + ui / 2)?;
     if third - second < SYNC_MIN_US {
         return Err(Error::Framing);
     }
     wait_until(phy, third + ui / 2)?;
     let level = sample(phy)?;
     let start = if level == previous {
-        third + (third - second)
+        third + (second - first)
     } else {
         third
     };

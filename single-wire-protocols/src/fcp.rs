@@ -89,8 +89,8 @@ impl Detection {
         }
     }
 
-    /// Whether the adapter has answered a read, even with a NACK: a timeout
-    /// before then means no adapter is listening.
+    /// Whether the adapter has answered a read, even with a NACK.
+    /// A discovery ping alone does not count.
     pub fn answered(&self) -> bool {
         self.capability.is_some()
     }

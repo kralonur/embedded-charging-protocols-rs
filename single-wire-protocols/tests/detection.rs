@@ -24,7 +24,9 @@ struct Source {
     pings: usize,
     pending: bool,
     silent: bool,
-    slow: bool,
+    /// Time from releasing D− or sampling its level until the call returns.
+    release_us: u64,
+    sample_us: u64,
     read_bits: Vec<bool>,
     contention: bool,
     stretch_sync: bool,
@@ -34,7 +36,11 @@ struct Source {
     reject_write: bool,
     corrupt_readback: bool,
     damaged_write_acks: usize,
-    sync_us: u64,
+    /// Its sync pulses, high and low.
+    sync_us: (u64, u64),
+    /// Its own bit time, and the time from the released bus to its ping.
+    ui: u64,
+    delay: u64,
 }
 
 impl Source {
@@ -47,7 +53,8 @@ impl Source {
             pings: 0,
             pending: false,
             silent: false,
-            slow: false,
+            release_us: 0,
+            sample_us: 0,
             read_bits: vec![],
             contention: false,
             stretch_sync: false,
@@ -57,7 +64,9 @@ impl Source {
             reject_write: false,
             corrupt_readback: false,
             damaged_write_acks: 0,
-            sync_us: Q,
+            sync_us: (Q, Q),
+            ui: UI,
+            delay: UI,
         }
     }
 
@@ -66,14 +75,15 @@ impl Source {
         if self.silent {
             return;
         }
-        let mut at = self.now + UI;
+        let ui = self.ui;
+        let mut at = self.now + self.delay;
         self.edges.push((at, true));
-        at += 16 * UI;
+        at += 16 * ui;
         self.edges.push((at, false));
         if self.pings % 3 != 2 {
             return;
         }
-        at += 3 * UI;
+        at += 3 * ui;
         let reply = if let Some(registers) = &mut self.registers {
             let packet: Vec<u8> = self.read_bits[self.command_start + 1..]
                 .as_chunks::<9>()
@@ -125,30 +135,37 @@ impl Source {
             sync(&mut self.edges, &mut at, previous, next, self.sync_us);
             for bit in (0..8).rev() {
                 self.edges.push((at, byte & (1 << bit) != 0));
-                at += UI;
+                at += ui;
             }
             previous = byte.count_ones().is_multiple_of(2);
             if matches!(reply, Reply::BadParity) && index == 0 {
                 previous = !previous;
             }
             self.edges.push((at, previous));
-            at += UI;
+            at += ui;
         }
         sync(&mut self.edges, &mut at, previous, true, self.sync_us);
         self.edges.push((at, true));
-        at += 16 * UI;
+        at += 16 * ui;
         self.edges.push((at, false));
     }
 }
 
-fn sync(edges: &mut Vec<(u64, bool)>, at: &mut u64, previous: bool, next: bool, q: u64) {
+fn sync(
+    edges: &mut Vec<(u64, bool)>,
+    at: &mut u64,
+    previous: bool,
+    next: bool,
+    (high_us, low_us): (u64, u64),
+) {
+    let width = |high| if high { high_us } else { low_us };
     for high in [!previous, previous] {
         edges.push((*at, high));
-        *at += q;
+        *at += width(high);
     }
     if previous == next {
         edges.push((*at, !previous));
-        *at += q;
+        *at += width(!previous);
     }
 }
 
@@ -175,7 +192,7 @@ impl Transport for Source {
             && self
                 .edges
                 .last()
-                .is_some_and(|(at, _)| self.now >= *at && self.now < *at + UI)
+                .is_some_and(|(at, _)| self.now >= *at && self.now < *at + self.ui)
         {
             self.contention = true;
         }
@@ -183,18 +200,18 @@ impl Transport for Source {
         if high.is_none() && self.pending {
             self.pending = false;
             self.response();
+            self.now += self.release_us;
         }
         Ok(())
     }
     fn sample(&mut self) -> Result<bool, ()> {
-        if self.slow {
-            self.now += 9;
-        }
+        let captured = self.now;
+        self.now += self.sample_us;
         Ok(self
             .edges
             .iter()
             .rev()
-            .find(|(at, _)| *at <= self.now)
+            .find(|(at, _)| *at <= captured)
             .is_some_and(|(_, high)| *high))
     }
     fn now_us(&self) -> u32 {
@@ -356,7 +373,7 @@ fn absent_or_slow_transport_fails_bounded_and_releases() {
     // Three unanswered pings (about 3.5 ms each) and two 16 ms recovery gaps.
     assert!(source.now < 48_000);
     let mut source = Source::new([]);
-    source.slow = true;
+    source.sample_us = 9;
     assert_eq!(detect(&mut source), Err(Error::Timing));
     assert_eq!(source.level, None);
     let mut source = Source::new([]);
@@ -589,12 +606,13 @@ fn activation_keeps_the_chargers_dp_protection_bit() {
 fn short_charger_syncs_decode() {
     use single_wire_protocols::scp::control::{Output, Session};
     let adapter = controlled_adapter();
-    for sync_us in [24, 30, 44] {
+    // The last two are pulses that slow edges make uneven.
+    for sync_us in [(24, 24), (30, 30), (44, 44), (30, 50), (55, 25)] {
         let mut source = controlled_source();
         source.sync_us = sync_us;
         let mut session =
             Session::start(adapter, Output::new(adapter, 9_000, 1_000).unwrap()).unwrap();
-        assert_eq!(run(&mut session, &mut source), Ok(()), "{sync_us} µs");
+        assert_eq!(run(&mut session, &mut source), Ok(()), "{sync_us:?} µs");
     }
 }
 
@@ -615,4 +633,64 @@ fn damaged_write_acknowledgement_is_retried() {
         .count();
     assert_eq!(control_writes, 3);
     assert_eq!(source.registers.unwrap()[0xa0], 0xc1);
+}
+
+// Discovery precedes any register access. Table B.4 gives explicit ping
+// widths, not a ±23% allowance on each absolute pulse.
+#[test]
+fn discovery_requires_a_complete_ping_and_does_not_send_a_command() {
+    use single_wire_protocols::discovery_ping;
+    for ui in [124, 142, 144, 160, 176, 178, 196] {
+        let mut source = Source::new([]);
+        source.ui = ui;
+        source.delay = UI;
+        let result = discovery_ping(&mut source);
+        if (144..=176).contains(&ui) {
+            assert_eq!(result, Ok(()), "{ui} µs");
+        } else {
+            assert_eq!(result, Err(Error::Framing), "{ui} µs");
+        }
+        assert_eq!(source.pings, 1);
+        assert_eq!(source.level, None);
+        assert_eq!(source.read_bits.len(), 1); // Only the active-low UI.
+        assert!(source.commands.is_empty());
+    }
+    // A sampler can capture at entry and return 8 µs later. Vary the
+    // release latency across a whole poll at the latest legal start.
+    for release_us in 0..=8 {
+        let mut source = Source::new([]);
+        source.ui = 176;
+        source.delay = 5 * source.ui - UI;
+        source.release_us = release_us;
+        source.sample_us = 8;
+        assert_eq!(discovery_ping(&mut source), Ok(()));
+    }
+    let mut source = Source::new([]);
+    source.silent = true;
+    assert_eq!(discovery_ping(&mut source), Err(Error::Timeout));
+    assert_eq!(source.level, None);
+    assert_eq!(source.pings, 1);
+}
+
+// The Table B.3 limits apply even at the end of Figure B.6's five-UI
+// response window. One terminal UI has elapsed when the bus is released.
+#[test]
+fn chargers_with_another_clock_are_detected() {
+    for ui in [144, 150, 160, 170, 176] {
+        for delay in [ui / 2, 5 * ui - UI] {
+            let mut source = Source::new([Reply::Ack(0x10)]);
+            (source.ui, source.delay) = (ui, delay);
+            source.sync_us = (ui / 4, ui / 4);
+            assert!(detect(&mut source).is_ok(), "SCP, UI {ui}, after {delay}");
+            assert!(!source.contention);
+
+            let mut source = fcp_source();
+            (source.ui, source.delay) = (ui, delay);
+            source.sync_us = (ui / 4, ui / 4);
+            assert!(
+                fcp_detect(&mut source).is_ok(),
+                "FCP, UI {ui}, after {delay}"
+            );
+        }
+    }
 }
